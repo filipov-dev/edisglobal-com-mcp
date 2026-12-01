@@ -58,6 +58,11 @@ pub struct KvmSession {
     /// Хост Management API этой VPS (например, `123456.edisglobal.com`); не
     /// статичен — меняется при миграции VPS, поэтому всегда берётся из ответа.
     pub api_host: String,
+    /// Хост PTR/DNS API (`dns-api.edisglobal.com`); документация EDIS путает
+    /// его с api_host: PTR-эндпоинты на api_host отвечают 400 (наблюдено на
+    /// живой приёмке). `None` — PTR-маршрут падает назад на api_host.
+    #[serde(default)]
+    pub api_rdns: Option<String>,
     pub kvm_id: String,
     pub signature: String,
     /// Unix-время истечения сессии, секунды.
@@ -291,13 +296,21 @@ impl EdisClient {
         form: &[(String, String)],
     ) -> Result<Value, EdisError> {
         validate_path(path)?;
-        let url = self.kvm_url(&session.api_host, path)?;
+        // PTR-эндпоинты живут на отдельном rdns-хосте: на api_host они
+        // отвечают 400 (документация EDIS здесь неточна).
+        let ptr = PTR_PATHS.contains(&path);
+        let base_host = if ptr {
+            session.api_rdns.as_deref().unwrap_or(&session.api_host)
+        } else {
+            &session.api_host
+        };
+        let url = self.kvm_url(base_host, path)?;
         let mut fields = Vec::with_capacity(form.len() + 4);
         fields.push(("signature".to_owned(), session.signature.clone()));
         fields.push(("kvm_id".to_owned(), session.kvm_id.clone()));
         fields.push(("valid_until".to_owned(), session.valid_until.to_string()));
-        // PTR-эндпоинты без префикса /kvm/v2 требуют и поле api_host.
-        if PTR_PATHS.contains(&path) {
+        // PTR-эндпоинты требуют и поле api_host (значение — Management-хост).
+        if ptr {
             fields.push(("api_host".to_owned(), session.api_host.clone()));
         }
         fields.extend(form.iter().cloned());
@@ -1158,6 +1171,7 @@ mod tests {
         let client = client_at(&session_server, &order_server, 1024 * 1024);
         let session = KvmSession {
             api_host: "evil.example.com".to_owned(),
+            api_rdns: Some("evil.example.com".to_owned()),
             kvm_id: KVM_ID.to_owned(),
             signature: SIGNATURE.to_owned(),
             valid_until: unix_now() + 3600,
@@ -1190,6 +1204,7 @@ mod tests {
         let client = client_at(&session_server, &order_server, 1024 * 1024);
         let session = KvmSession {
             api_host: "kvm-test.edisglobal.com".to_owned(),
+            api_rdns: Some("kvm-test.edisglobal.com".to_owned()),
             kvm_id: KVM_ID.to_owned(),
             signature: SIGNATURE.to_owned(),
             valid_until: unix_now() + 3600,
@@ -1441,6 +1456,7 @@ mod tests {
     fn session_debug_hides_signature() {
         let session = KvmSession {
             api_host: "kvm-test.edisglobal.com".to_owned(),
+            api_rdns: Some("kvm-test.edisglobal.com".to_owned()),
             kvm_id: KVM_ID.to_owned(),
             signature: SIGNATURE.to_owned(),
             valid_until: unix_now() + 3600,

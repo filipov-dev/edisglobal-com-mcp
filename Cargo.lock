@@ -835,7 +835,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "edisglobal-com-api"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "keyring",
  "reqwest",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "edisglobal-com-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "edisglobal-com-mcp-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "edisglobal-com-api",
  "rmcp",

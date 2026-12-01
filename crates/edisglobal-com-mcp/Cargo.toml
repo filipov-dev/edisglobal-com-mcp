@@ -21,8 +21,8 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "io-std"]
 toml = "1.2.0"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
-edisglobal-com-api = { version = "0.1.2", path = "../edisglobal-com-api" }
-edisglobal-com-mcp-core = { version = "0.1.2", path = "../edisglobal-com-mcp-core" }
+edisglobal-com-api = { version = "0.1.3", path = "../edisglobal-com-api" }
+edisglobal-com-mcp-core = { version = "0.1.3", path = "../edisglobal-com-mcp-core" }
 
 [dependencies.rmcp]
 version = "3.8.0"
