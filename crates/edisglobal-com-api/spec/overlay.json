@@ -27,6 +27,10 @@
     {
       "slug": "order",
       "description": "Order API: services, catalog, balance; ordering, upgrade and cancel"
+    },
+    {
+      "slug": "looking-glass",
+      "description": "Looking Glass network diagnostics: quick ping, TCP port, MTR and traceroute from EDIS nodes"
     }
   ],
   "operations": [
@@ -358,6 +362,62 @@
       "access": "destructive",
       "confirm": true,
       "summary": "Cancel a VPS service"
+    },
+    {
+      "func": "lg.ping",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "Quick ping from a Looking Glass node"
+    },
+    {
+      "func": "lg.port",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "TCP port check from a Looking Glass node"
+    },
+    {
+      "func": "lg.probes",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "Detailed ping, MTR or traceroute from a Looking Glass node"
+    },
+    {
+      "func": "lg.location",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "Show the Looking Glass node location"
+    },
+    {
+      "func": "lg.locations",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "List Looking Glass locations (node hostnames)"
+    },
+    {
+      "func": "lg.client",
+      "toolset": "looking-glass",
+      "access": "read",
+      "confirm": false,
+      "summary": "Show the public IP seen by a Looking Glass node"
+    },
+    {
+      "func": "kvm.replace-disk",
+      "toolset": "install",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Replace the VPS disk with an uploaded qcow2 image; wipes all data"
+    },
+    {
+      "func": "order.ip-change",
+      "toolset": "order",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Change the standard IP of a service"
     }
   ]
 }

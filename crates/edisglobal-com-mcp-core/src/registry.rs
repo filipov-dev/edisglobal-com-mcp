@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use edisglobal_com_api::EdisError;
-use edisglobal_com_api::client::{EdisClient, KvmSession};
+use edisglobal_com_api::client::{EdisClient, KvmSession, LgMethod};
 use edisglobal_com_api::generated::operations;
 use edisglobal_com_api::spec::{AccessLevel, Api, FuncDef, OperationSpec};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
@@ -120,6 +120,12 @@ fn operation_tool(operation: &OperationSpec, func: &FuncDef) -> Tool {
             " Pass `kvm_id` (from `order-services`); the session is opened automatically.",
         );
     }
+    if func.api == Api::LookingGlass {
+        description.push_str(
+            " Pass `node` (a Looking Glass node hostname from `lg-locations`; public API, \
+             no authentication).",
+        );
+    }
 
     let summary = operation.summary.trim();
     let mut tool = Tool::new(tool_name(&func.name), description, Arc::new(schema));
@@ -155,17 +161,32 @@ fn find(func_or_tool: &str) -> Option<(OperationSpec, Arc<FuncDef>)> {
 pub enum PreparedCall {
     /// Функция kvm: путь и поля формы без служебных; `kvm_id` извлечён отдельно —
     /// по нему клиент открывает сессию и сам добавляет `signature`/`valid_until`.
+    /// Multipart-функции (`kvm.replace-disk`) уходят multipart-формой, а путь к
+    /// локальному файлу вынесен в `file_path` — клиент читает файл сам.
     Kvm {
         kvm_id: String,
         path: String,
         form: Vec<(String, String)>,
+        multipart: bool,
+        file_path: Option<String>,
     },
     /// Функция order: креды клиент добавляет сам, в форму (`json = false`) или в
     /// JSON-тело (`json = true`).
     Order {
         path: String,
         json: bool,
+        multipart: bool,
         params: Vec<(String, String)>,
+    },
+    /// Функция Looking Glass: публичный узел `node` — параметр `node` из
+    /// аргументов; GET уходит параметрами query, POST с `json` — JSON-телом.
+    /// Аутентификации нет, узел проверяется клиентом по `*.edisglobal.com`.
+    LookingGlass {
+        node: Option<String>,
+        method: LgMethod,
+        path: String,
+        params: Vec<(String, String)>,
+        json: bool,
     },
 }
 
@@ -222,12 +243,15 @@ pub fn build_call(func_or_tool: &str, args: &Map<String, Value>) -> Result<Prepa
                 ));
             }
             let mut kvm_id = String::new();
+            let mut file_path = None;
             let mut form = Vec::new();
             for (name, value) in params {
-                if name == "kvm_id" {
-                    kvm_id = value;
-                } else {
-                    form.push((name, value));
+                match name.as_str() {
+                    "kvm_id" => kvm_id = value,
+                    // У multipart-функций файл — бинарная часть multipart, а не
+                    // текстовая; путь к нему клиент читает с локального диска.
+                    "file" if func.multipart => file_path = Some(value),
+                    _ => form.push((name, value)),
                 }
             }
             if kvm_id.is_empty() {
@@ -236,10 +260,18 @@ pub fn build_call(func_or_tool: &str, args: &Map<String, Value>) -> Result<Prepa
                     tool_name(&func.name)
                 ));
             }
+            if func.multipart && file_path.is_none() {
+                return Err(format!(
+                    "parameter `file` is required for `{}`",
+                    tool_name(&func.name)
+                ));
+            }
             Ok(PreparedCall::Kvm {
                 kvm_id,
                 path: func.path.clone(),
                 form,
+                multipart: func.multipart,
+                file_path,
             })
         }
         Api::Order => {
@@ -253,7 +285,38 @@ pub fn build_call(func_or_tool: &str, args: &Map<String, Value>) -> Result<Prepa
             Ok(PreparedCall::Order {
                 path: func.path.clone(),
                 json: func.json,
+                multipart: func.multipart,
                 params,
+            })
+        }
+        Api::LookingGlass => {
+            let method = match func.method.as_str() {
+                "GET" => LgMethod::Get,
+                "POST" => LgMethod::Post,
+                other => {
+                    return Err(format!(
+                        "function `{}`: unsupported method {other}",
+                        tool_name(&func.name)
+                    ));
+                }
+            };
+            let mut node = String::new();
+            let mut lg_params = Vec::new();
+            for (name, value) in params {
+                if name == "node" {
+                    node = value;
+                } else {
+                    lg_params.push((name, value));
+                }
+            }
+            Ok(PreparedCall::LookingGlass {
+                // Пустой node — узел по умолчанию клиента (для каталога локаций
+                // и адреса отправителя он не обязателен).
+                node: (!node.is_empty()).then_some(node),
+                method,
+                path: func.path.clone(),
+                params: lg_params,
+                json: func.json,
             })
         }
     }
@@ -293,13 +356,48 @@ pub async fn run_operation(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     match build_call(func_or_tool, args)? {
-        PreparedCall::Kvm { kvm_id, path, form } => {
+        PreparedCall::Kvm {
+            kvm_id,
+            path,
+            form,
+            multipart,
+            file_path,
+        } => {
+            // Отправка одной из двух веток: multipart-загрузка или обычная форма.
+            // Замыкание живёт в пределах match, заимствования локальны.
+            async fn send(
+                clients: &ToolClients,
+                session: &KvmSession,
+                path: &str,
+                form: &[(String, String)],
+                multipart: bool,
+                file_path: Option<&str>,
+            ) -> Result<Value, EdisError> {
+                if multipart {
+                    let file_path = file_path.expect("file проверен в build_call");
+                    clients
+                        .edis
+                        .kvm_upload(session, path, form, file_path)
+                        .await
+                } else {
+                    clients.edis.kvm_call(session, path, form).await
+                }
+            }
             let session: KvmSession = clients
                 .edis
                 .ensure_session(&kvm_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            match clients.edis.kvm_call(&session, &path, &form).await {
+            match send(
+                clients,
+                &session,
+                &path,
+                &form,
+                multipart,
+                file_path.as_deref(),
+            )
+            .await
+            {
                 Err(EdisError::SessionExpired) => {
                     clients.edis.invalidate_session(&kvm_id);
                     let session = clients
@@ -307,18 +405,39 @@ pub async fn run_operation(
                         .ensure_session(&kvm_id)
                         .await
                         .map_err(|error| error.to_string())?;
-                    clients
-                        .edis
-                        .kvm_call(&session, &path, &form)
-                        .await
-                        .map_err(|error| error.to_string())
+                    send(
+                        clients,
+                        &session,
+                        &path,
+                        &form,
+                        multipart,
+                        file_path.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
                 }
                 other => other.map_err(|error| error.to_string()),
             }
         }
-        PreparedCall::Order { path, json, params } => clients
+        PreparedCall::Order {
+            path,
+            json,
+            multipart,
+            params,
+        } => clients
             .edis
-            .order_call(&path, json, &params)
+            .order_call(&path, json, multipart, &params)
+            .await
+            .map_err(|error| error.to_string()),
+        PreparedCall::LookingGlass {
+            node,
+            method,
+            path,
+            params,
+            json,
+        } => clients
+            .edis
+            .lg_call(node.as_deref(), method, &path, &params, json)
             .await
             .map_err(|error| error.to_string()),
     }
@@ -357,6 +476,12 @@ mod tests {
             "tools: {tools:?}"
         );
         assert!(tools.contains(&"ptr-get".to_owned()), "tools: {tools:?}");
+        // Looking Glass — публичный read-only toolset на любом уровне.
+        assert!(tools.contains(&"lg-ping".to_owned()), "tools: {tools:?}");
+        assert!(
+            tools.contains(&"lg-locations".to_owned()),
+            "tools: {tools:?}"
+        );
         assert!(
             !tools.contains(&"kvm-power-on".to_owned()),
             "tools: {tools:?}"
@@ -473,11 +598,20 @@ mod tests {
         args.insert("password".to_owned(), Value::String("root-pw".to_owned()));
         args.insert("confirm".to_owned(), Value::Bool(true));
         let prepared = build_call("kvm-reinstall", &args).unwrap();
-        let PreparedCall::Kvm { kvm_id, path, form } = prepared else {
+        let PreparedCall::Kvm {
+            kvm_id,
+            path,
+            form,
+            multipart,
+            file_path,
+        } = prepared
+        else {
             panic!("ожидали вызов kvm");
         };
         assert_eq!(kvm_id, KVM_ID);
         assert_eq!(path, "/kvm/v2/set/reinstall");
+        assert!(!multipart, "reinstall — обычная форма");
+        assert_eq!(file_path, None);
         assert_eq!(
             form,
             vec![
@@ -488,12 +622,81 @@ mod tests {
     }
 
     #[test]
+    fn build_call_prepares_multipart_calls() {
+        // Multipart-kvm: путь к файлу вынесен из form, confirm обязателен.
+        let mut args = Map::new();
+        args.insert("kvm_id".to_owned(), Value::String(KVM_ID.to_owned()));
+        args.insert(
+            "file".to_owned(),
+            Value::String("/tmp/disk.qcow2".to_owned()),
+        );
+        args.insert("pw".to_owned(), Value::String("root-pw".to_owned()));
+        args.insert("confirm".to_owned(), Value::Bool(true));
+        let prepared = build_call("kvm-replace-disk", &args).unwrap();
+        let PreparedCall::Kvm {
+            kvm_id,
+            path,
+            form,
+            multipart,
+            file_path,
+        } = prepared
+        else {
+            panic!("ожидали вызов kvm");
+        };
+        assert_eq!(kvm_id, KVM_ID);
+        assert_eq!(path, "/kvm/v2/upload_qcow2");
+        assert!(multipart);
+        assert_eq!(file_path.as_deref(), Some("/tmp/disk.qcow2"));
+        // file ушёл в file_path, в form остаётся только pw.
+        assert_eq!(form, vec![("pw".to_owned(), "root-pw".to_owned())]);
+
+        // Без confirm ничего не выполняется.
+        let mut args = Map::new();
+        args.insert("kvm_id".to_owned(), Value::String(KVM_ID.to_owned()));
+        args.insert(
+            "file".to_owned(),
+            Value::String("/tmp/disk.qcow2".to_owned()),
+        );
+        args.insert("pw".to_owned(), Value::String("root-pw".to_owned()));
+        let error = build_call("kvm-replace-disk", &args).unwrap_err();
+        assert!(error.contains("confirm"), "error: {error}");
+
+        // Multipart-order: order остаётся текстовым параметром.
+        let mut args = Map::new();
+        args.insert(
+            "order".to_owned(),
+            Value::String(r#"{"oldip":"198.51.100.1","serviceid":123456}"#.to_owned()),
+        );
+        args.insert("confirm".to_owned(), Value::Bool(true));
+        let prepared = build_call("order-ip-change", &args).unwrap();
+        let PreparedCall::Order {
+            path,
+            json,
+            multipart,
+            params,
+        } = prepared
+        else {
+            panic!("ожидали вызов order");
+        };
+        assert_eq!(path, "/kvm/v2/add/standard_ip_change");
+        assert!(!json);
+        assert!(multipart);
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
     fn build_call_prepares_order_form_and_json() {
         // Форма: order.products несёт location_id.
         let mut args = Map::new();
         args.insert("location_id".to_owned(), Value::String("01".to_owned()));
         let prepared = build_call("order-products", &args).unwrap();
-        let PreparedCall::Order { path, json, params } = prepared else {
+        let PreparedCall::Order {
+            path,
+            json,
+            multipart: _,
+            params,
+        } = prepared
+        else {
             panic!("ожидали вызов order");
         };
         assert_eq!(path, "/kvm/v2/get/products");
@@ -514,7 +717,13 @@ mod tests {
         );
         args.insert("confirm".to_owned(), Value::Bool(true));
         let prepared = build_call("order-upgrade", &args).unwrap();
-        let PreparedCall::Order { path, json, params } = prepared else {
+        let PreparedCall::Order {
+            path,
+            json,
+            multipart: _,
+            params,
+        } = prepared
+        else {
             panic!("ожидали вызов order");
         };
         assert_eq!(path, "/kvm/v2/add/upgrade");
@@ -533,6 +742,72 @@ mod tests {
         args.insert("confirm".to_owned(), Value::Bool(true));
         let error = build_call("kvm-power-state", &args).unwrap_err();
         assert!(error.contains("kvm_id"), "error: {error}");
+    }
+
+    #[test]
+    fn build_call_prepares_looking_glass_calls() {
+        // GET: node извлечён, остальные параметры уходят в query.
+        let mut args = Map::new();
+        args.insert(
+            "node".to_owned(),
+            Value::String("at.edisglobal.com".to_owned()),
+        );
+        args.insert("target".to_owned(), Value::String("1.1.1.1".to_owned()));
+        args.insert("family".to_owned(), Value::String("4".to_owned()));
+        let prepared = build_call("lg-ping", &args).unwrap();
+        let PreparedCall::LookingGlass {
+            node,
+            method,
+            path,
+            params,
+            json,
+        } = prepared
+        else {
+            panic!("ожидали вызов looking-glass");
+        };
+        assert_eq!(node.as_deref(), Some("at.edisglobal.com"));
+        assert!(matches!(method, LgMethod::Get));
+        assert_eq!(path, "/api/v1/ping");
+        assert_eq!(
+            params,
+            vec![
+                ("target".to_owned(), "1.1.1.1".to_owned()),
+                ("family".to_owned(), "4".to_owned())
+            ]
+        );
+        assert!(!json);
+
+        // POST JSON: lg.probes, все body-параметры обязательны.
+        let mut args = Map::new();
+        args.insert(
+            "node".to_owned(),
+            Value::String("at.edisglobal.com".to_owned()),
+        );
+        args.insert("target".to_owned(), Value::String("1.1.1.1".to_owned()));
+        args.insert("test".to_owned(), Value::String("mtr".to_owned()));
+        args.insert("family".to_owned(), Value::String("4".to_owned()));
+        let prepared = build_call("lg-probes", &args).unwrap();
+        let PreparedCall::LookingGlass {
+            node,
+            method,
+            json,
+            params,
+            ..
+        } = prepared
+        else {
+            panic!("ожидали вызов looking-glass");
+        };
+        assert_eq!(node.as_deref(), Some("at.edisglobal.com"));
+        assert!(matches!(method, LgMethod::Post));
+        assert!(json);
+        assert_eq!(params.len(), 3, "params: {params:?}");
+
+        // node опционален у lg.locations: None — узел по умолчанию клиента.
+        let prepared = build_call("lg-locations", &Map::new()).unwrap();
+        let PreparedCall::LookingGlass { node, .. } = prepared else {
+            panic!("ожидали вызов looking-glass");
+        };
+        assert_eq!(node, None);
     }
 
     /// Полная цепочка kvm-вызова: auth отдаёт сессию, kvm-запрос без подписи
@@ -605,6 +880,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value["status"], "success");
+    }
+
+    /// Looking Glass — публичный API: вызов работает и без учётных данных
+    /// в хранилище, сессии kvm не открываются.
+    #[tokio::test]
+    async fn run_operation_calls_looking_glass_without_credentials() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/locations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "locations": [{"node": "at.edisglobal.com"}]
+            })))
+            .mount(&session_server)
+            .await;
+
+        // Хранилище пусто: креды Looking Glass не нужны.
+        let edis = EdisClient::with_kvm_suffix(
+            session_server.uri().parse().unwrap(),
+            order_server.uri().parse().unwrap(),
+            Arc::new(InMemoryStore::new()),
+            "default".to_owned(),
+            1024 * 1024,
+            "127.0.0.1",
+        )
+        .unwrap();
+        let clients = ToolClients::new(Arc::new(edis));
+
+        // node = адрес мока: суффикс-оверрайд тестового клиента его пропускает;
+        // без node ушёл бы дефолтный публичный узел — сеть в тестах не трогаем.
+        let mut args = Map::new();
+        args.insert("node".to_owned(), Value::String(session_server.uri()));
+        let value = run_operation(&clients, "lg-locations", &args)
+            .await
+            .unwrap();
+        assert!(
+            value["locations"].is_object() || value["locations"].is_array(),
+            "{value}"
+        );
+        // Запросов к order-базе не было: lg уходит на узел из node.
+        assert_eq!(order_server.received_requests().await.unwrap().len(), 0);
     }
 
     #[test]

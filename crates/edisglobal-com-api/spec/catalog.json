@@ -2,7 +2,8 @@
   "apis": {
     "session": "https://session.edisglobal.com",
     "kvm": "https://api-host.edisglobal.com",
-    "order": "https://order.edisglobal.com"
+    "order": "https://order.edisglobal.com",
+    "looking-glass": "https://ping.edisglobal.com"
   },
   "funcs": [
     {
@@ -862,6 +863,195 @@
         }
       ],
       "description": "Cancel a VPS service. Credentials are supplied by the server."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.ping",
+      "method": "GET",
+      "path": "/api/v1/ping",
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": true,
+          "description": "Looking Glass node hostname from `lg-locations`, e.g. at.edisglobal.com"
+        },
+        {
+          "name": "target",
+          "location": "query",
+          "required": true,
+          "description": "Public IPv4/IPv6 address or DNS hostname, without scheme or port"
+        },
+        {
+          "name": "family",
+          "location": "query",
+          "required": false,
+          "description": "auto (default), 4 or 6"
+        }
+      ],
+      "description": "One ICMP echo request from a Looking Glass node; read summary.received and summary.averageMs. No authentication needed."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.port",
+      "method": "GET",
+      "path": "/api/v1/port",
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": true,
+          "description": "Looking Glass node hostname from `lg-locations`"
+        },
+        {
+          "name": "target",
+          "location": "query",
+          "required": true,
+          "description": "Public IPv4/IPv6 address or DNS hostname"
+        },
+        {
+          "name": "port",
+          "location": "query",
+          "required": true,
+          "description": "One port from 1 through 65535; no ranges, lists or service names"
+        },
+        {
+          "name": "family",
+          "location": "query",
+          "required": false,
+          "description": "auto (default), 4 or 6"
+        }
+      ],
+      "description": "One TCP port check from a Looking Glass node. No authentication needed."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.probes",
+      "method": "POST",
+      "path": "/api/v1/probes",
+      "json": true,
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": true,
+          "description": "Looking Glass node hostname from `lg-locations`"
+        },
+        {
+          "name": "target",
+          "location": "body",
+          "required": true,
+          "description": "Public IPv4/IPv6 address or DNS hostname"
+        },
+        {
+          "name": "test",
+          "location": "body",
+          "required": true,
+          "description": "ping, mtr or traceroute"
+        },
+        {
+          "name": "family",
+          "location": "body",
+          "required": true,
+          "description": "auto, 4 or 6"
+        }
+      ],
+      "description": "Detailed measurement from a Looking Glass node: four-packet ping, five-cycle MTR or UDP traceroute; 35-second execution budget on the node."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.location",
+      "method": "GET",
+      "path": "/api/v1/location",
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": true,
+          "description": "Looking Glass node hostname from `lg-locations`"
+        }
+      ],
+      "description": "The node location, its IP addresses and software version."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.locations",
+      "method": "GET",
+      "path": "/api/v1/locations",
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": false,
+          "description": "Node hostname; defaults to at.edisglobal.com"
+        }
+      ],
+      "description": "Looking Glass location directory: node hostnames to pass as `node` to the other lg tools."
+    },
+    {
+      "api": "looking-glass",
+      "name": "lg.client",
+      "method": "GET",
+      "path": "/api/v1/client",
+      "params": [
+        {
+          "name": "node",
+          "location": "query",
+          "required": false,
+          "description": "Node hostname; defaults to at.edisglobal.com"
+        }
+      ],
+      "description": "The public IP address seen by the Looking Glass node."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.replace-disk",
+      "method": "POST",
+      "path": "/kvm/v2/upload_qcow2",
+      "multipart": true,
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "file",
+          "location": "form",
+          "required": true,
+          "description": "Local path to the qcow2 image to upload and set as the VPS disk"
+        },
+        {
+          "name": "pw",
+          "location": "form",
+          "required": true,
+          "description": "New root password for the VPS; used if cloud-init is enabled"
+        },
+        {
+          "name": "cloudinit_user_data",
+          "location": "form",
+          "required": false,
+          "description": "Optional cloud-init user data (YAML)"
+        }
+      ],
+      "description": "Upload a qcow2 image and REPLACE the VPS disk with it: WIPES ALL DATA. The client adds yes_purge_all_my_data=1 itself; confirm is mandatory."
+    },
+    {
+      "api": "order",
+      "name": "order.ip-change",
+      "method": "POST",
+      "path": "/kvm/v2/add/standard_ip_change",
+      "multipart": true,
+      "params": [
+        {
+          "name": "order",
+          "location": "form",
+          "required": true,
+          "description": "JSON object with oldip (current IP) and serviceid (numeric service id), e.g. {\"oldip\":\"198.51.100.1\",\"serviceid\":123456}"
+        }
+      ],
+      "description": "Standard IP change: move the service to a new standard IP. Creates a real change on a live service; the old IP is not preserved. Credentials are supplied by the server."
     }
   ]
 }

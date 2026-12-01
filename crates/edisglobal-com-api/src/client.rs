@@ -39,6 +39,17 @@ const SESSION_MARGIN_SECS: i64 = 60;
 /// `api_host`, как требует документация EDIS.
 const PTR_PATHS: [&str; 3] = ["/get/ptr", "/set/ptr", "/del/ptr"];
 
+/// Узел Looking Glass по умолчанию: публичный узел EDIS; каталог локаций
+/// (`/api/v1/locations`) доступен на любом узле.
+pub const DEFAULT_LG_NODE: &str = "at.edisglobal.com";
+
+/// HTTP-метод запроса Looking Glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LgMethod {
+    Get,
+    Post,
+}
+
 /// Сессия одного KVM VPS из ответа auth.
 ///
 /// `Debug` не раскрывает подпись, чтобы она не попала в логи.
@@ -192,14 +203,33 @@ impl EdisClient {
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|err| EdisError::Json(self.clean(&secrets, err.to_string())))?;
+        // Ключи верхнего уровня в лог помогают диагностике неожиданных форм
+        // ответа: имена полей секретами не являются, значений здесь нет.
+        if let Some(object) = value.as_object() {
+            let keys: Vec<&String> = object.keys().collect();
+            tracing::debug!(?keys, "auth response top-level keys");
+        }
+        // Явный статус ошибки в теле (без поля error): показываем message как есть.
+        if value.get("status").and_then(Value::as_str) == Some("error") {
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the auth request failed")
+                .to_owned();
+            return Err(EdisError::Api(self.clean(&secrets, message)));
+        }
         if let Some(message) = error_message(&value) {
             // Ошибка в теле ответа auth трактуется как отклонённые учётные
             // данные: документированные отказы входа EDIS приходят так.
             let _ = self.clean(&secrets, message);
             return Err(EdisError::AuthRejected);
         }
-        let sessions =
-            parse_sessions(&value).map_err(|err| EdisError::Api(self.clean(&secrets, err)))?;
+        let sessions = parse_sessions(&value).map_err(|err| match err {
+            // Пустые data — аккаунт без VPS: не сбой разбора, а состояние с
+            // понятным текстом.
+            AuthParse::NoVps => EdisError::NoVps,
+            AuthParse::Malformed(text) => EdisError::Api(self.clean(&secrets, text)),
+        })?;
         let count = sessions.len();
         if let Ok(mut cache) = self.sessions.lock() {
             *cache = sessions
@@ -303,20 +333,172 @@ impl EdisClient {
         Ok(value)
     }
 
+    /// Загружает qcow2-образ и заменяет им диск VPS: multipart/form-data на
+    /// `api_host` сессии со служебными полями; `yes_purge_all_my_data=1`
+    /// клиент ставит сам — подтверждением служит `confirm` реестра. Файл
+    /// читается с локального диска; имя файла уходит частью multipart.
+    pub async fn kvm_upload(
+        &self,
+        session: &KvmSession,
+        path: &str,
+        form: &[(String, String)],
+        file_path: &str,
+    ) -> Result<Value, EdisError> {
+        validate_path(path)?;
+        let url = self.kvm_url(&session.api_host, path)?;
+        let file_bytes = tokio::fs::read(file_path).await.map_err(|err| {
+            EdisError::Network(format!("cannot read the local file `{file_path}`: {err}"))
+        })?;
+        let file_name = std::path::Path::new(file_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("disk.qcow2")
+            .to_owned();
+
+        let mut multipart = reqwest::multipart::Form::new()
+            .text("signature", session.signature.clone())
+            .text("kvm_id", session.kvm_id.clone())
+            .text("valid_until", session.valid_until.to_string())
+            .text("yes_purge_all_my_data", "1");
+        for (name, value) in form {
+            multipart = multipart.text(name.clone(), value.clone());
+        }
+        multipart = multipart.part(
+            "file",
+            reqwest::multipart::Part::bytes(file_bytes).file_name(file_name),
+        );
+
+        let secrets = self.secrets(None);
+        let request = self
+            .http
+            .post(url)
+            .multipart(multipart)
+            .build()
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(EdisError::SessionExpired);
+        }
+        let body = self.read_body(response).await?;
+        if !status.is_success() {
+            return Err(EdisError::Http {
+                status: status.as_u16(),
+                body: self.clean(&secrets, truncated_body(&body)),
+            });
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|err| EdisError::Json(self.clean(&secrets, err.to_string())))?;
+        if let Some(message) = error_message(&value) {
+            return Err(EdisError::Api(self.clean(&secrets, message)));
+        }
+        Ok(value)
+    }
+
+    /// Выполняет функцию Looking Glass API с узла `node` (публичный API без
+    /// аутентификации; `None` — узел по умолчанию [`DEFAULT_LG_NODE`]). GET
+    /// уходит параметрами query, POST с `json = true` — JSON-телом; узел
+    /// проверяется по суффиксу `*.edisglobal.com`, путь — только `/api/v1/...`.
+    pub async fn lg_call(
+        &self,
+        node: Option<&str>,
+        method: LgMethod,
+        path: &str,
+        params: &[(String, String)],
+        json: bool,
+    ) -> Result<Value, EdisError> {
+        if !path.starts_with("/api/v1/") || path.contains("..") {
+            return Err(EdisError::InvalidPath(path.to_owned()));
+        }
+        let node = node
+            .filter(|node| !node.is_empty())
+            .unwrap_or(DEFAULT_LG_NODE);
+        let base = if node.contains("://") {
+            reqwest::Url::parse(node)
+                .map_err(|err| EdisError::InvalidHost(format!("{node}: {err}")))?
+        } else {
+            reqwest::Url::parse(&format!("https://{node}"))
+                .map_err(|err| EdisError::InvalidHost(format!("{node}: {err}")))?
+        };
+        let host = base.host_str().unwrap_or_default();
+        if !(host == self.kvm_suffix || host.ends_with(&format!(".{}", self.kvm_suffix))) {
+            return Err(EdisError::InvalidHost(host.to_owned()));
+        }
+        let url = self.join(&base, path)?;
+        let builder = match method {
+            LgMethod::Get => self.http.get(url).query(params),
+            LgMethod::Post if json => {
+                // Все параметры Looking Glass — строки по документации:
+                // числовой авто-typing здесь не нужен и вреден ("4" — строка).
+                let mut body = serde_json::Map::new();
+                for (name, value) in params {
+                    body.insert(name.clone(), Value::String(value.clone()));
+                }
+                self.http.post(url).json(&Value::Object(body))
+            }
+            // На снимке Looking Glass POST только с JSON-телом; иное —
+            // ошибка снимка.
+            LgMethod::Post => {
+                return Err(EdisError::InvalidPath(format!(
+                    "{path}: POST without a JSON body is not supported"
+                )));
+            }
+        };
+        let request = builder
+            .build()
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let status = response.status();
+        let body = self.read_body(response).await?;
+        if !status.is_success() {
+            return Err(EdisError::Http {
+                status: status.as_u16(),
+                body: truncated_body(&body),
+            });
+        }
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|err| EdisError::Json(err.to_string()))?;
+        if let Some(message) = error_message(&value) {
+            return Err(EdisError::Api(message));
+        }
+        Ok(value)
+    }
+
     /// Выполняет функцию Order API: email и пароль клиент добавляет сам, в форму
-    /// (`json = false`) или в JSON-тело (`json = true`); в query учётные данные
-    /// не уходят никогда.
+    /// (`json = false`), в JSON-тело (`json = true`) или multipart-формой
+    /// (`multipart = true`); в query учётные данные не уходят никогда.
     pub async fn order_call(
         &self,
         path: &str,
         json: bool,
+        multipart: bool,
         params: &[(String, String)],
     ) -> Result<Value, EdisError> {
         validate_order_path(path)?;
         let url = self.join(&self.order_base, path)?;
         let credentials = self.credentials()?;
         let secrets = self.secrets(Some(credentials.password()));
-        let request = if json {
+        let request = if multipart {
+            let mut form = reqwest::multipart::Form::new()
+                .text("email", credentials.email().to_owned())
+                .text("pw", credentials.password().to_owned());
+            for (name, value) in params {
+                form = form.text(name.clone(), value.clone());
+            }
+            self.http
+                .post(url)
+                .multipart(form)
+                .build()
+                .map_err(|err| EdisError::Network(err.to_string()))?
+        } else if json {
             let mut body = serde_json::Map::new();
             body.insert(
                 "email".to_owned(),
@@ -471,23 +653,56 @@ impl fmt::Debug for EdisClient {
     }
 }
 
+/// Ошибка разбора ответа auth: пустые `data` — аккаунт без VPS (состояние с
+/// понятным текстом), остальное — неожиданная форма ответа.
+#[derive(Debug)]
+enum AuthParse {
+    NoVps,
+    Malformed(String),
+}
+
 /// Разбирает ответ auth: объект `data` с записью на каждый VPS аккаунта.
-fn parse_sessions(value: &Value) -> Result<Vec<KvmSession>, String> {
-    let data = value
-        .get("data")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "the auth response has no data object".to_owned())?;
+/// Пустой или отсутствующий `data` — аккаунт без VPS: документация этот
+/// случай не описывает, на живой приёмке (2026-12-01) он встретился.
+fn parse_sessions(value: &Value) -> Result<Vec<KvmSession>, AuthParse> {
+    let data = match value.get("data") {
+        None | Some(Value::Null) => return Err(AuthParse::NoVps),
+        Some(Value::Object(map)) if map.is_empty() => return Err(AuthParse::NoVps),
+        Some(Value::Array(list)) if list.is_empty() => return Err(AuthParse::NoVps),
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(AuthParse::Malformed(format!(
+                "the auth response data is {}, expected an object",
+                json_type_name(other)
+            )));
+        }
+    };
     let mut sessions = Vec::new();
     for entry in data.values() {
-        let session: KvmSession = serde_json::from_value(entry.clone())
-            .map_err(|err| format!("the auth response data is malformed: {err}"))?;
+        let session: KvmSession = serde_json::from_value(entry.clone()).map_err(|err| {
+            AuthParse::Malformed(format!("the auth response data is malformed: {err}"))
+        })?;
         if session.kvm_id.is_empty() || session.api_host.is_empty() || session.signature.is_empty()
         {
-            return Err("the auth response data is missing session fields".to_owned());
+            return Err(AuthParse::Malformed(
+                "the auth response data is missing session fields".to_owned(),
+            ));
         }
         sessions.push(session);
     }
     Ok(sessions)
+}
+
+/// Имя типа JSON для текста ошибки разбора.
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// Сообщение ошибки EDIS: поле `message` ответа, иначе поле `error` (строка или
@@ -554,7 +769,7 @@ mod tests {
     use super::*;
     use crate::credentials::InMemoryStore;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
 
     const EMAIL: &str = "tester@example.com";
@@ -794,7 +1009,7 @@ mod tests {
 
         let client = client_at(&session_server, &order_server, 1024 * 1024);
         let value = client
-            .order_call("/kvm/v2/get/locations", false, &[])
+            .order_call("/kvm/v2/get/locations", false, false, &[])
             .await
             .unwrap();
         assert_eq!(value["status"], "success");
@@ -825,6 +1040,7 @@ mod tests {
             .order_call(
                 "/kvm/v2/add/upgrade",
                 true,
+                false,
                 &[
                     ("kvmid".to_owned(), KVM_ID.to_owned()),
                     ("newpid".to_owned(), "1502".to_owned()),
@@ -847,7 +1063,7 @@ mod tests {
 
         let client = client_at(&session_server, &order_server, 1024 * 1024);
         let err = client
-            .order_call("/kvm/v2/get/services", true, &[])
+            .order_call("/kvm/v2/get/services", true, false, &[])
             .await
             .unwrap_err();
         assert!(matches!(err, EdisError::AuthRejected), "{err:?}");
@@ -901,7 +1117,7 @@ mod tests {
         let err = client.refresh_sessions().await.unwrap_err();
         assert!(matches!(err, EdisError::NoCredentials { .. }), "{err:?}");
         let err = client
-            .order_call("/kvm/v2/get/locations", false, &[])
+            .order_call("/kvm/v2/get/locations", false, false, &[])
             .await
             .unwrap_err();
         assert!(matches!(err, EdisError::NoCredentials { .. }), "{err:?}");
@@ -985,7 +1201,7 @@ mod tests {
             assert!(matches!(err, EdisError::InvalidPath(_)), "{bad}: {err:?}");
         }
         for bad in ["/other", "/kvm/v2/../secret"] {
-            let err = client.order_call(bad, false, &[]).await.unwrap_err();
+            let err = client.order_call(bad, false, false, &[]).await.unwrap_err();
             assert!(matches!(err, EdisError::InvalidPath(_)), "{bad}: {err:?}");
         }
         assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
@@ -1049,6 +1265,178 @@ mod tests {
         assert!(matches!(err, EdisError::TooLarge), "{err:?}");
     }
 
+    #[tokio::test]
+    async fn lg_ping_sends_query_and_parses() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ping"))
+            .and(query_param("target", "1.1.1.1"))
+            .and(query_param("family", "4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "no_reply",
+                "summary": {"received": 0}
+            })))
+            .expect(1)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let value = client
+            .lg_call(
+                Some(session_server.uri().as_str()),
+                LgMethod::Get,
+                "/api/v1/ping",
+                &[
+                    ("target".to_owned(), "1.1.1.1".to_owned()),
+                    ("family".to_owned(), "4".to_owned()),
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["summary"]["received"], 0);
+    }
+
+    #[tokio::test]
+    async fn lg_probes_sends_json_body() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/probes"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["target"], "1.1.1.1", "{body}");
+                assert_eq!(body["test"], "mtr", "{body}");
+                // family распознан как строка из аргумента инструмента.
+                assert_eq!(body["family"], "4", "{body}");
+                ResponseTemplate::new(200).set_body_json(json!({"status": "ok"}))
+            })
+            .expect(1)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let value = client
+            .lg_call(
+                Some(session_server.uri().as_str()),
+                LgMethod::Post,
+                "/api/v1/probes",
+                &[
+                    ("target".to_owned(), "1.1.1.1".to_owned()),
+                    ("test".to_owned(), "mtr".to_owned()),
+                    ("family".to_owned(), "4".to_owned()),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn lg_foreign_node_rejected_without_request() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client
+            .lg_call(
+                Some("evil.example.com"),
+                LgMethod::Get,
+                "/api/v1/ping",
+                &[("target".to_owned(), "1.1.1.1".to_owned())],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::InvalidHost(_)), "{err:?}");
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn kvm_upload_sends_multipart_with_file() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/upload_qcow2"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                assert!(body.contains("name=\"signature\""), "{body}");
+                assert!(body.contains("name=\"kvm_id\""), "{body}");
+                assert!(body.contains("name=\"yes_purge_all_my_data\""), "{body}");
+                assert!(body.contains("filename=\"disk.qcow2\""), "{body}");
+                assert!(body.contains("qcow-bytes-CONTENT"), "{body}");
+                assert!(body.contains("name=\"pw\""), "{body}");
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let dir = std::env::temp_dir().join("disk.qcow2");
+        std::fs::write(&dir, b"qcow-bytes-CONTENT").unwrap();
+        let value = client
+            .kvm_upload(
+                &session,
+                "/kvm/v2/upload_qcow2",
+                &[("pw".to_owned(), "root-pw".to_owned())],
+                dir.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "success");
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn order_ip_change_sends_multipart() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/add/standard_ip_change"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                assert!(body.contains("name=\"email\""), "{body}");
+                assert!(body.contains("name=\"pw\""), "{body}");
+                assert!(body.contains("name=\"order\""), "{body}");
+                assert!(body.contains("oldip"), "{body}");
+                assert!(!req.url.as_str().contains("oldip"), "{}", req.url);
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&order_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let value = client
+            .order_call(
+                "/kvm/v2/add/standard_ip_change",
+                false,
+                true,
+                &[(
+                    "order".to_owned(),
+                    r#"{"oldip":"198.51.100.1","serviceid":123456}"#.to_owned(),
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "success");
+    }
+
     #[test]
     fn session_debug_hides_signature() {
         let session = KvmSession {
@@ -1078,12 +1466,72 @@ mod tests {
 
     #[test]
     fn parse_sessions_needs_data_object() {
-        assert!(parse_sessions(&json!({"status": "success"})).is_err());
+        // Без data — аккаунт без VPS, отдельная ветка ошибки.
+        assert!(matches!(
+            parse_sessions(&json!({"status": "success"})),
+            Err(AuthParse::NoVps)
+        ));
         let sessions = parse_sessions(&auth_body(3600, "kvm-test.edisglobal.com"))
             .expect("корректный ответ auth");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].kvm_id, KVM_ID);
         assert_eq!(sessions[0].api_host, "kvm-test.edisglobal.com");
+    }
+
+    #[test]
+    fn empty_data_means_no_vps() {
+        for body in [
+            json!({"status": "success", "data": {}}),
+            json!({"status": "success", "data": []}),
+            json!({"status": "success", "data": null}),
+        ] {
+            assert!(
+                matches!(parse_sessions(&body), Err(AuthParse::NoVps)),
+                "{body}"
+            );
+        }
+        // Неожиданная форма data — ошибка разбора с типом значения.
+        assert!(matches!(
+            parse_sessions(&json!({"status": "success", "data": "oops"})),
+            Err(AuthParse::Malformed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_without_vps_is_no_vps_error() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        // Аккаунт без VPS: успех без данных (наблюдено на живой приёмке).
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "success"})))
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client.refresh_sessions().await.unwrap_err();
+        assert!(matches!(err, EdisError::NoVps), "{err:?}");
+        assert!(err.to_string().contains("no active VPS"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn auth_status_error_shows_message() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        // Ошибка со статусом в теле, но без поля error: message показывается как есть.
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "error",
+                "message": "api disabled for this account"
+            })))
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client.refresh_sessions().await.unwrap_err();
+        assert!(matches!(err, EdisError::Api(_)), "{err:?}");
+        assert!(err.to_string().contains("api disabled"), "{err}");
     }
 
     #[test]

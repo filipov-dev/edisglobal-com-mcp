@@ -19,7 +19,10 @@ pub mod credentials;
 pub mod error;
 pub mod spec;
 
-pub use client::{DEFAULT_KVM_SUFFIX, DEFAULT_MAX_RESPONSE_BYTES, EdisClient, KvmSession};
+pub use client::{
+    DEFAULT_KVM_SUFFIX, DEFAULT_LG_NODE, DEFAULT_MAX_RESPONSE_BYTES, EdisClient, KvmSession,
+    LgMethod,
+};
 pub use credentials::{
     CredentialError, CredentialStore, EdisCredentials, InMemoryStore, KEYRING_SERVICE, KeyringStore,
 };

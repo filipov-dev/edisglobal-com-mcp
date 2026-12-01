@@ -92,22 +92,23 @@ fn kvm_operations_carry_kvm_id_and_known_paths() {
     }
 }
 
-/// Снимок EDIS: все функции — POST; JSON-тело только у order.services и
-/// order.upgrade, остальные order-функции — форма.
+/// Снимок EDIS: у кабинета (session/kvm/order) все функции — POST;
+/// JSON-тело у order.services, order.upgrade и lg.probes, kvm — всегда форма.
 #[test]
 fn methods_and_json_flags_match_edis() {
     let catalog = load_catalog();
     for func in &catalog.funcs {
-        assert_eq!(
-            func.method, "POST",
-            "{}: у EDIS все функции POST",
-            func.name
-        );
-        if func.json {
+        if func.api != Api::LookingGlass {
             assert_eq!(
-                func.api,
-                Api::Order,
-                "{}: json-тело есть только у order-функций",
+                func.method, "POST",
+                "{}: у кабинета все функции POST",
+                func.name
+            );
+        }
+        if func.json {
+            assert!(
+                func.api == Api::Order || func.api == Api::LookingGlass,
+                "{}: json-тело есть только у order- и looking-glass-функций",
                 func.name
             );
         }
@@ -118,11 +119,13 @@ fn methods_and_json_flags_match_edis() {
         .filter(|func| func.json)
         .map(|func| func.name.as_str())
         .collect();
-    assert_eq!(json_funcs, ["order.services", "order.upgrade"]);
+    assert_eq!(json_funcs, ["order.services", "order.upgrade", "lg.probes"]);
 
-    // email/pw в каталоге — только у auth; order-функции их не содержат.
+    // email и пароль портала в каталоге — только у auth; у order-функций их
+    // нет (креды инжектит клиент); pw у kvm.replace-disk — новый root-пароль
+    // машины, не креды портала.
     for func in &catalog.funcs {
-        if func.name == "auth" {
+        if func.name == "auth" || func.name == "kvm.replace-disk" {
             continue;
         }
         assert!(
@@ -155,19 +158,49 @@ fn every_operation_references_existing_toolset() {
     }
 }
 
-/// Состав снимка зафиксирован: 47 функций каталога (36 kvm + auth + 10 order),
-/// 46 инструментов после исключения auth.
+/// Состав снимка зафиксирован: 53 функции каталога (36 kvm + auth + 10 order
+/// + 6 looking-glass + 2 multipart), 54 инструмента после исключения auth.
 #[test]
 fn snapshot_size_is_stable() {
     let catalog = load_catalog();
-    assert_eq!(catalog.funcs.len(), 47, "каталог: {}", catalog.funcs.len());
+    assert_eq!(catalog.funcs.len(), 55, "каталог: {}", catalog.funcs.len());
     let overlay = load_overlay();
     let tool_operations = operations().len();
     assert_eq!(
         overlay.operations.len(),
-        47,
+        55,
         "дополнение: {}",
         overlay.operations.len()
     );
-    assert_eq!(tool_operations, 46, "инструментов: {tool_operations}");
+    assert_eq!(tool_operations, 54, "инструментов: {tool_operations}");
+}
+
+/// Looking Glass: публичный read-only домен — пути только /api/v1/...,
+/// операции все read, у ping/port/location обязателен node.
+#[test]
+fn looking_glass_operations_are_read_only_public() {
+    for (operation, func) in operations() {
+        if !operation.func.starts_with("lg.") {
+            continue;
+        }
+        assert_eq!(func.api, Api::LookingGlass, "{}", operation.func);
+        assert_eq!(
+            operation.access,
+            edisglobal_com_api::spec::AccessLevel::Read,
+            "{}: lg только для чтения",
+            operation.func
+        );
+        assert!(
+            func.path.starts_with("/api/v1/"),
+            "{}: путь вне /api/v1/",
+            func.name
+        );
+        if operation.func != "lg.locations" && operation.func != "lg.client" {
+            assert!(
+                func.param("node").is_some_and(|param| param.required),
+                "у {} нет обязательного node",
+                operation.func
+            );
+        }
+    }
 }

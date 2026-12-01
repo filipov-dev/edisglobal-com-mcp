@@ -125,6 +125,14 @@ fn validate_catalog(catalog: &serde_json::Value) {
             panic!("{CATALOG_PATH}: функция {name}: json должен быть булевым, получено {json}");
         }
 
+        if let Some(multipart) = func.get("multipart")
+            && !multipart.is_boolean()
+        {
+            panic!(
+                "{CATALOG_PATH}: функция {name}: multipart должен быть булевым, получено {multipart}"
+            );
+        }
+
         let params = as_array(func, CATALOG_PATH, "params");
         for param in params {
             let param_name = str_field(param, CATALOG_PATH, "name");

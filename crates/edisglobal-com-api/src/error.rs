@@ -46,6 +46,16 @@ pub enum EdisError {
     #[error("kvm_id `{kvm_id}` is not among the account VPS; call `order-services` for the list")]
     UnknownKvm { kvm_id: String },
 
+    /// На аккаунте нет VPS: Management API требует хотя бы одну активную машину.
+    /// Если машина есть, а ответ пустой — форма ответа неожиданная; в лог
+    /// сервера попадают ключи ответа без значений.
+    #[error(
+        "the EDIS auth response carries no VPS sessions: the account likely has no active VPS \
+         (the Management API needs at least one); if you do have one, the response shape is \
+         unexpected"
+    )]
+    NoVps,
+
     /// Тело ответа не разбирается как JSON.
     #[error("EDIS response is not valid JSON: {0}")]
     Json(String),

@@ -68,6 +68,11 @@ pub enum Api {
     Kvm,
     /// Order API: каталог, баланс, заказы — `order.edisglobal.com`.
     Order,
+    /// Looking Glass API: ping, TCP port, MTR, traceroute с узлов EDIS.
+    /// Публичный API без аутентификации; узел задаётся параметром `node`
+    /// (например `at.edisglobal.com`), базовый адрес в каталоге — плейсхолдер.
+    #[serde(rename = "looking-glass")]
+    LookingGlass,
 }
 
 impl Api {
@@ -77,6 +82,7 @@ impl Api {
             Self::Session => "session",
             Self::Kvm => "kvm",
             Self::Order => "order",
+            Self::LookingGlass => "looking-glass",
         }
     }
 }
@@ -119,9 +125,14 @@ pub struct FuncDef {
     /// Путь запроса на базовом адресе сущности.
     pub path: String,
     pub params: Vec<ParamDef>,
-    /// Тело уходит JSON-объектом, а не формой (`get/services`, `add/upgrade`).
+    /// Тело уходит JSON-объектом, а не формой (`get/services`, `add/upgrade`,
+    /// `lg.probes`).
     #[serde(default)]
     pub json: bool,
+    /// Тело уходит multipart/form-data (`upload_qcow2`, `standard_ip_change`):
+    /// то же, что form-параметры, но multipart-кодированием.
+    #[serde(default)]
+    pub multipart: bool,
     pub description: String,
 }
 

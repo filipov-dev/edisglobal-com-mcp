@@ -64,6 +64,7 @@ edisglobal-com-mcp ui
 | `kvm-images` | `install` | read | Список образов автоустановки ОС |
 | `kvm-isos` | `install` | read | Список ISO |
 | `kvm-reinstall` | `install` | destructive, `confirm` | Переустановить ОС (затирает все данные) |
+| `kvm-replace-disk` | `install` | destructive, `confirm` | Заменить диск VPS загруженным qcow2 |
 | `kvm-mount-iso` | `install` | write | Смонтировать ISO |
 | `kvm-unmount-iso` | `install` | write | Отмонтировать ISO |
 | `kvm-download-iso` | `install` | write | Добавить свой ISO по URL |
@@ -97,11 +98,18 @@ edisglobal-com-mcp ui
 | `order-billingcycles` | `order` | read | Биллинг-циклы |
 | `order-paymentmethods` | `order` | read | Способы оплаты |
 | `order-balance` | `order` | read | Баланс аккаунта |
+| `lg-ping` | `looking-glass` | read | ICMP-пинг с узла Looking Glass |
+| `lg-port` | `looking-glass` | read | Проверка TCP-порта с узла |
+| `lg-probes` | `looking-glass` | read | MTR и traceroute с узла |
+| `lg-location` | `looking-glass` | read | Информация об узле |
+| `lg-locations` | `looking-glass` | read | Каталог узлов Looking Glass |
+| `lg-client` | `looking-glass` | read | Публичный IP, видимый узлу |
 | `order-serviceid` | `order` | read | Service id по kvm_id |
 | `order-kvmid` | `order` | read | kvm_id по service id |
 | `order-create` | `order` | destructive, `confirm` | Заказ VPS (реальный заказ и счёт) |
 | `order-upgrade` | `order` | destructive, `confirm` | Апгрейд тарифа |
 | `order-cancel` | `order` | destructive, `confirm` | Отмена услуги |
+| `order-ip-change` | `order` | destructive, `confirm` | Смена стандартного IP услуги |
 
 Наборы (`toolsets`) фильтруют список инструментов, если в профиле указаны. Инструменты `kvm-*` и `ptr-*` принимают `kvm_id` — идентификатор VPS из `order-services`: по нему сервер сам открывает сессию и подставляет подпись; хост Management API клиент берёт из ответа auth и проверяет домен. Инструменты `order-*` учётных данных не принимают — сервер подставляет их из профиля сам. Аргументы `ip` у `ptr-*` — JSON: массив для чтения и удаления, объект `{ip: hostname}` для записи.
 
