@@ -1,0 +1,32 @@
+[package]
+name = "edisglobal-com-api"
+description = "API кабинета EDIS Global: снимок спецификации, исполнитель запросов, учётные данные"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Secret Service в Linux — через zbus (чистый Rust): бинарник не линкуется с libdbus и
+# OpenSSL и собирается статически (musl). Синхронный API keyring можно вызывать из кода
+# внутри tokio-рантайма без взаимоблокировки.
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+# form: параметры функций EDIS уходят POST-формой; json: JSON-тело отдельных функций
+# order API; rustls без OpenSSL — статическая сборка. Cookie не нужны: EDIS stateless.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+wiremock = "0.6.5"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

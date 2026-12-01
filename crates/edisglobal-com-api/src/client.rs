@@ -1,0 +1,1103 @@
+//! Клиент кабинета EDIS Global: двухуровневая сессия и выполнение запросов.
+//!
+//! Границы безопасности:
+//! - пароль уходит только в auth-запрос (`session_base`) и только POST-формой,
+//!   не в query; order-запросы тоже несут email и пароль, но только в теле
+//!   (форма или JSON), не в query;
+//! - kvm-запросы идут только на `api_host` из ответа auth и только в домене
+//!   `*.edisglobal.com`; путь — только `/kvm/v2/...` и PTR-троица `/get/ptr`,
+//!   `/set/ptr`, `/del/ptr`; произвольные хосты и пути недоступны;
+//! - EDIS stateless: cookie не нужны, каждая kvm-функция несёт `signature`,
+//!   `kvm_id` и `valid_until`; сессии кэшируются по `kvm_id` и обновляются по
+//!   истечении `valid_until`;
+//! - пароль, email и подписи сессий вырезаются из текстов ошибок, чтобы не
+//!   попасть в логи и ответы MCP-клиенту.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::credentials::{CredentialStore, EdisCredentials};
+use crate::error::{EdisError, truncated_body};
+
+/// Лимит тела ответа по умолчанию — 1 МиБ.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Разрешённый домен kvm-хостов: рабочий `api_host` приходит из ответа auth и
+/// проверяется по этому суффиксу.
+const KVM_HOST_SUFFIX: &str = "edisglobal.com";
+
+/// Запас на расхождение часов: сессия считается истёкшей за 60 с до `valid_until`,
+/// чтобы запрос не ушёл с уже просроченной подписью.
+const SESSION_MARGIN_SECS: i64 = 60;
+
+/// Пути PTR без префикса `/kvm/v2`: для них клиент дополнительно передаёт поле
+/// `api_host`, как требует документация EDIS.
+const PTR_PATHS: [&str; 3] = ["/get/ptr", "/set/ptr", "/del/ptr"];
+
+/// Сессия одного KVM VPS из ответа auth.
+///
+/// `Debug` не раскрывает подпись, чтобы она не попала в логи.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct KvmSession {
+    /// Хост Management API этой VPS (например, `123456.edisglobal.com`); не
+    /// статичен — меняется при миграции VPS, поэтому всегда берётся из ответа.
+    pub api_host: String,
+    pub kvm_id: String,
+    pub signature: String,
+    /// Unix-время истечения сессии, секунды.
+    pub valid_until: i64,
+    pub suspended: Option<String>,
+    pub description: Option<String>,
+}
+
+impl fmt::Debug for KvmSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KvmSession")
+            .field("api_host", &self.api_host)
+            .field("kvm_id", &self.kvm_id)
+            .field("signature", &"***")
+            .field("valid_until", &self.valid_until)
+            .finish()
+    }
+}
+
+impl KvmSession {
+    /// Сессия ещё действует: до истечения больше запаса [`SESSION_MARGIN_SECS`].
+    fn alive(&self, now: i64) -> bool {
+        now + SESSION_MARGIN_SECS < self.valid_until
+    }
+}
+
+/// Текущее Unix-время в секундах; сбой системных часов — не путь наружу.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Клиент кабинета EDIS Global.
+///
+/// Сессии kvm кэшируются между вызовами; при истечении или отказе 401/403
+/// вызывающий ([`crate::client::EdisClient::ensure_session`] и ядро) обновляет
+/// сессию реальным auth-запросом и повторяет один раз.
+pub struct EdisClient {
+    http: reqwest::Client,
+    /// Сервер аутентификации: единственный получатель пароля.
+    session_base: reqwest::Url,
+    /// Order API: каталог, баланс, заказы.
+    order_base: reqwest::Url,
+    store: Arc<dyn CredentialStore>,
+    profile: String,
+    max_response_bytes: usize,
+    /// Суффикс разрешённых kvm-хостов; переопределяется только в тестах,
+    /// чтобы wiremock на 127.0.0.1 проходил проверку домена.
+    kvm_suffix: &'static str,
+    /// Сессии kvm по `kvm_id`, общий для всех вызовов кэш.
+    sessions: Mutex<HashMap<String, KvmSession>>,
+}
+
+/// Суффикс kvm-хостов по умолчанию: документированный домен EDIS.
+pub const DEFAULT_KVM_SUFFIX: &str = KVM_HOST_SUFFIX;
+
+impl EdisClient {
+    /// Клиент кабинета по адресам сущностей из снимка и учётным данным профиля
+    /// в `store`. `max_response_bytes` — лимит тела ответа
+    /// ([`DEFAULT_MAX_RESPONSE_BYTES`] обычно достаточен).
+    pub fn new(
+        session_base: reqwest::Url,
+        order_base: reqwest::Url,
+        store: Arc<dyn CredentialStore>,
+        profile: String,
+        max_response_bytes: usize,
+    ) -> Result<Self, EdisError> {
+        Self::with_kvm_suffix(
+            session_base,
+            order_base,
+            store,
+            profile,
+            max_response_bytes,
+            KVM_HOST_SUFFIX,
+        )
+    }
+
+    /// [`EdisClient::new`] с другим суффиксом kvm-хостов. Только для тестов
+    /// (`#[doc(hidden)]`): подмена домена — ослабление границы безопасности.
+    #[doc(hidden)]
+    pub fn with_kvm_suffix(
+        session_base: reqwest::Url,
+        order_base: reqwest::Url,
+        store: Arc<dyn CredentialStore>,
+        profile: String,
+        max_response_bytes: usize,
+        kvm_suffix: &'static str,
+    ) -> Result<Self, EdisError> {
+        let http = reqwest::Client::builder()
+            .user_agent(format!("edisglobal-com-mcp/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        Ok(Self {
+            http,
+            session_base,
+            order_base,
+            store,
+            profile,
+            max_response_bytes,
+            kvm_suffix,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Создаёт сессии для всех VPS аккаунта: POST auth-формой (`email`, `pw`),
+    /// пароль уходит только в теле. Обновляет кэш сессий и возвращает полный
+    /// список; он же — проверка учётных данных для TUI.
+    pub async fn refresh_sessions(&self) -> Result<Vec<KvmSession>, EdisError> {
+        let credentials = self.credentials()?;
+        let form = [
+            ("email".to_owned(), credentials.email().to_owned()),
+            ("pw".to_owned(), credentials.password().to_owned()),
+        ];
+        let secrets = self.secrets(Some(credentials.password()));
+        let url = self.join(&self.session_base, "kvm/v2/get/auth")?;
+        let request = self
+            .http
+            .post(url)
+            .form(&form)
+            .build()
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let status = response.status();
+        let body = self.read_body(response).await?;
+
+        // Отказ входа EDIS оформляет статусами 400/401; остальное — прозрачная
+        // ошибка HTTP с обрезанным телом.
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(EdisError::AuthRejected);
+        }
+        if !status.is_success() {
+            return Err(EdisError::Http {
+                status: status.as_u16(),
+                body: self.clean(&secrets, truncated_body(&body)),
+            });
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|err| EdisError::Json(self.clean(&secrets, err.to_string())))?;
+        if let Some(message) = error_message(&value) {
+            // Ошибка в теле ответа auth трактуется как отклонённые учётные
+            // данные: документированные отказы входа EDIS приходят так.
+            let _ = self.clean(&secrets, message);
+            return Err(EdisError::AuthRejected);
+        }
+        let sessions =
+            parse_sessions(&value).map_err(|err| EdisError::Api(self.clean(&secrets, err)))?;
+        let count = sessions.len();
+        if let Ok(mut cache) = self.sessions.lock() {
+            *cache = sessions
+                .iter()
+                .map(|session| (session.kvm_id.clone(), session.clone()))
+                .collect();
+        }
+        // В лог не попадают ни подписи, ни хосты: только количество.
+        tracing::debug!(count, "auth session refreshed");
+        Ok(sessions)
+    }
+
+    /// Сессия kvm по `kvm_id`: из кэша, если ещё действительна, иначе — новый
+    /// auth-запрос. `kvm_id` берётся из аргументов инструмента, поэтому не
+    /// найденный id — понятная ошибка агенту, а не сбой.
+    pub async fn ensure_session(&self, kvm_id: &str) -> Result<KvmSession, EdisError> {
+        if let Some(session) = self.cached_session(kvm_id) {
+            return Ok(session);
+        }
+        let sessions = self.refresh_sessions().await?;
+        sessions
+            .into_iter()
+            .find(|session| session.kvm_id == kvm_id)
+            .ok_or_else(|| EdisError::UnknownKvm {
+                kvm_id: kvm_id.to_owned(),
+            })
+    }
+
+    /// Забывает сессию kvm: после отказа 401/403 следующий вызов пере-входит.
+    pub fn invalidate_session(&self, kvm_id: &str) {
+        if let Ok(mut cache) = self.sessions.lock() {
+            cache.remove(kvm_id);
+        }
+    }
+
+    /// Сессия из кэша, если она ещё действительна.
+    fn cached_session(&self, kvm_id: &str) -> Option<KvmSession> {
+        let now = unix_now();
+        self.lock_sessions()
+            .ok()?
+            .get(kvm_id)
+            .filter(|session| session.alive(now))
+            .cloned()
+    }
+
+    fn lock_sessions(&self) -> Result<MutexGuard<'_, HashMap<String, KvmSession>>, EdisError> {
+        self.sessions
+            .lock()
+            .map_err(|_| EdisError::Network("the session cache is poisoned".to_owned()))
+    }
+
+    /// Выполняет kvm-функцию Management API: POST-формой на `api_host` сессии,
+    /// `signature`, `kvm_id` и `valid_until` клиент добавляет сам. Ответ 401/403
+    /// — [`EdisError::SessionExpired`]: вызывающий обновляет сессию и повторяет.
+    pub async fn kvm_call(
+        &self,
+        session: &KvmSession,
+        path: &str,
+        form: &[(String, String)],
+    ) -> Result<Value, EdisError> {
+        validate_path(path)?;
+        let url = self.kvm_url(&session.api_host, path)?;
+        let mut fields = Vec::with_capacity(form.len() + 4);
+        fields.push(("signature".to_owned(), session.signature.clone()));
+        fields.push(("kvm_id".to_owned(), session.kvm_id.clone()));
+        fields.push(("valid_until".to_owned(), session.valid_until.to_string()));
+        // PTR-эндпоинты без префикса /kvm/v2 требуют и поле api_host.
+        if PTR_PATHS.contains(&path) {
+            fields.push(("api_host".to_owned(), session.api_host.clone()));
+        }
+        fields.extend(form.iter().cloned());
+
+        let secrets = self.secrets(None);
+        let request = self
+            .http
+            .post(url)
+            .form(&fields)
+            .build()
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(EdisError::SessionExpired);
+        }
+        let body = self.read_body(response).await?;
+        if !status.is_success() {
+            return Err(EdisError::Http {
+                status: status.as_u16(),
+                body: self.clean(&secrets, truncated_body(&body)),
+            });
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|err| EdisError::Json(self.clean(&secrets, err.to_string())))?;
+        if let Some(message) = error_message(&value) {
+            return Err(EdisError::Api(self.clean(&secrets, message)));
+        }
+        Ok(value)
+    }
+
+    /// Выполняет функцию Order API: email и пароль клиент добавляет сам, в форму
+    /// (`json = false`) или в JSON-тело (`json = true`); в query учётные данные
+    /// не уходят никогда.
+    pub async fn order_call(
+        &self,
+        path: &str,
+        json: bool,
+        params: &[(String, String)],
+    ) -> Result<Value, EdisError> {
+        validate_order_path(path)?;
+        let url = self.join(&self.order_base, path)?;
+        let credentials = self.credentials()?;
+        let secrets = self.secrets(Some(credentials.password()));
+        let request = if json {
+            let mut body = serde_json::Map::new();
+            body.insert(
+                "email".to_owned(),
+                Value::String(credentials.email().to_owned()),
+            );
+            body.insert(
+                "pw".to_owned(),
+                Value::String(credentials.password().to_owned()),
+            );
+            for (name, value) in params {
+                body.insert(name.clone(), json_value(value));
+            }
+            self.http
+                .post(url)
+                .json(&Value::Object(body))
+                .build()
+                .map_err(|err| EdisError::Network(err.to_string()))?
+        } else {
+            let mut fields = Vec::with_capacity(params.len() + 2);
+            fields.push(("email".to_owned(), credentials.email().to_owned()));
+            fields.push(("pw".to_owned(), credentials.password().to_owned()));
+            fields.extend(params.iter().cloned());
+            self.http
+                .post(url)
+                .form(&fields)
+                .build()
+                .map_err(|err| EdisError::Network(err.to_string()))?
+        };
+        let response = self
+            .http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            // Order API авторизуется каждым запросом: отказ 401/403 — неверные
+            // креды, а не истёкшая сессия.
+            return Err(EdisError::AuthRejected);
+        }
+        let body = self.read_body(response).await?;
+        if !status.is_success() {
+            return Err(EdisError::Http {
+                status: status.as_u16(),
+                body: self.clean(&secrets, truncated_body(&body)),
+            });
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|err| EdisError::Json(self.clean(&secrets, err.to_string())))?;
+        if let Some(message) = error_message(&value) {
+            return Err(EdisError::Api(self.clean(&secrets, message)));
+        }
+        Ok(value)
+    }
+
+    /// Учётные данные профиля из хранилища.
+    pub(crate) fn credentials(&self) -> Result<EdisCredentials, EdisError> {
+        match self.store.load(&self.profile) {
+            Ok(Some(credentials)) => Ok(credentials),
+            Ok(None) => Err(EdisError::NoCredentials {
+                profile: self.profile.clone(),
+            }),
+            Err(err) => Err(EdisError::Store(err.to_string())),
+        }
+    }
+
+    /// URL kvm: база из `api_host` сессии (только `*.edisglobal.com`), путь
+    /// добавляется сегментом, а не заменяет последний.
+    fn kvm_url(&self, api_host: &str, path: &str) -> Result<reqwest::Url, EdisError> {
+        let base = if api_host.contains("://") {
+            reqwest::Url::parse(api_host)
+                .map_err(|err| EdisError::InvalidHost(format!("{api_host}: {err}")))?
+        } else {
+            reqwest::Url::parse(&format!("https://{api_host}"))
+                .map_err(|err| EdisError::InvalidHost(format!("{api_host}: {err}")))?
+        };
+        let host = base.host_str().unwrap_or_default();
+        if !(host == self.kvm_suffix || host.ends_with(&format!(".{}", self.kvm_suffix))) {
+            return Err(EdisError::InvalidHost(host.to_owned()));
+        }
+        self.join(&base, path)
+    }
+
+    /// URL базы со слэшем в конце пути, чтобы `join` добавил, а не заменил
+    /// последний сегмент.
+    fn join(&self, base: &reqwest::Url, path: &str) -> Result<reqwest::Url, EdisError> {
+        let mut base = base.clone();
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        base.join(path.trim_start_matches('/'))
+            .map_err(|err| EdisError::Network(format!("bad path `{path}`: {err}")))
+    }
+
+    /// Читает тело ответа в пределах `max_response_bytes`; переполнение —
+    /// [`EdisError::TooLarge`] (тело целиком не скачивается).
+    async fn read_body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, EdisError> {
+        let max = self.max_response_bytes;
+        if let Some(len) = response.content_length()
+            && len > max as u64
+        {
+            return Err(EdisError::TooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))?
+        {
+            if body.len() + chunk.len() > max {
+                return Err(EdisError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// Секреты текущего запроса: пароль, email и подписи всех кэшированных
+    /// сессий. Попадают в тексты ошибок только в вырезанном виде.
+    fn secrets(&self, password: Option<&str>) -> Vec<String> {
+        let mut secrets = Vec::new();
+        if let Some(password) = password
+            && !password.is_empty()
+        {
+            secrets.push(password.to_owned());
+        }
+        if let Ok(cache) = self.sessions.lock() {
+            secrets.extend(cache.values().map(|session| session.signature.clone()));
+        }
+        secrets.retain(|secret| !secret.is_empty());
+        secrets
+    }
+
+    /// Заменяет секреты в тексте на `***`.
+    fn clean(&self, secrets: &[String], text: impl Into<String>) -> String {
+        let mut text = text.into();
+        for secret in secrets {
+            text = text.replace(secret.as_str(), "***");
+        }
+        text
+    }
+}
+
+impl fmt::Debug for EdisClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Хранилище, кэш сессий и суффикс в отладочный вывод не попадают.
+        f.debug_struct("EdisClient")
+            .field("session_base", &self.session_base.as_str())
+            .field("order_base", &self.order_base.as_str())
+            .field("profile", &self.profile)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+/// Разбирает ответ auth: объект `data` с записью на каждый VPS аккаунта.
+fn parse_sessions(value: &Value) -> Result<Vec<KvmSession>, String> {
+    let data = value
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "the auth response has no data object".to_owned())?;
+    let mut sessions = Vec::new();
+    for entry in data.values() {
+        let session: KvmSession = serde_json::from_value(entry.clone())
+            .map_err(|err| format!("the auth response data is malformed: {err}"))?;
+        if session.kvm_id.is_empty() || session.api_host.is_empty() || session.signature.is_empty()
+        {
+            return Err("the auth response data is missing session fields".to_owned());
+        }
+        sessions.push(session);
+    }
+    Ok(sessions)
+}
+
+/// Сообщение ошибки EDIS: поле `message` ответа, иначе поле `error` (строка или
+/// объект). `Some` — только если ответ действительно об ошибке (`status` не
+/// `success`).
+fn error_message(value: &Value) -> Option<String> {
+    if value.get("status").and_then(Value::as_str) == Some("success") {
+        return None;
+    }
+    let top_message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty());
+    if let Some(message) = top_message {
+        return Some(message.to_owned());
+    }
+    let error = value.get("error")?;
+    match error {
+        Value::String(message) if !message.is_empty() => Some(message.clone()),
+        Value::Object(_) => {
+            let message = error.get("message").and_then(Value::as_str);
+            Some(match message {
+                Some(message) => message.to_owned(),
+                None => error.to_string(),
+            })
+        }
+        other if !other.is_null() => Some(other.to_string()),
+        _ => None,
+    }
+}
+
+/// Значение JSON-тела order-запроса из строкового аргумента инструмента: числа
+/// и булевы EDIS ждёт типизированными, поэтому они распознаются.
+fn json_value(text: &str) -> Value {
+    if let Ok(number) = text.parse::<i64>() {
+        return Value::Number(number.into());
+    }
+    match text {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => Value::String(text.to_owned()),
+    }
+}
+
+/// Путь kvm-функции: только префикс `/kvm/v2/` и PTR-троица, без `..`.
+fn validate_path(path: &str) -> Result<(), EdisError> {
+    let allowed = path.starts_with("/kvm/v2/") || PTR_PATHS.contains(&path);
+    if !allowed || path.contains("..") {
+        return Err(EdisError::InvalidPath(path.to_owned()));
+    }
+    Ok(())
+}
+
+/// Путь order-функции: только префикс `/kvm/v2/`, без `..`.
+fn validate_order_path(path: &str) -> Result<(), EdisError> {
+    if !path.starts_with("/kvm/v2/") || path.contains("..") {
+        return Err(EdisError::InvalidPath(path.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::InMemoryStore;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Match, Mock, MockServer, Request, ResponseTemplate};
+
+    const EMAIL: &str = "tester@example.com";
+    const PASSWORD: &str = "test-password-LEAKCHECK-1";
+    const SIGNATURE: &str = "test-signature-1";
+    /// kvm_id в тестах вымышленный: формат EDIS (`kvm_<account>_<id>`) не
+    /// контракту клиента не нужен.
+    const KVM_ID: &str = "kvm_100001_100001";
+
+    /// Тело запроса содержит все перечисленные фрагменты (форма urlencoded).
+    struct BodyContains(&'static [&'static str]);
+
+    impl Match for BodyContains {
+        fn matches(&self, request: &Request) -> bool {
+            let body = String::from_utf8_lossy(&request.body).into_owned();
+            self.0.iter().all(|part| body.contains(part))
+        }
+    }
+
+    /// Ответ auth с одной VPS; `valid_until` задаётся относительно текущего
+    /// времени, чтобы проверять и живые, и истёкшие сессии. `api_host` — адрес
+    /// мока (со схемой): kvm-запросы теста должны идти в wiremock, а не в сеть.
+    fn auth_body(valid_until_in: i64, api_host: &str) -> Value {
+        json!({
+            "status": "success",
+            "data": {
+                "kvm_100001_100001": {
+                    "api_host": api_host,
+                    "kvm_id": KVM_ID,
+                    "signature": SIGNATURE,
+                    "valid_until": unix_now() + valid_until_in,
+                    "suspended": "n",
+                    "description": "test-vps"
+                }
+            }
+        })
+    }
+
+    /// Клиент с тестовым суффиксом kvm-хостов: wiremock живёт на 127.0.0.1.
+    fn client_at(
+        session: &MockServer,
+        order: &MockServer,
+        max_response_bytes: usize,
+    ) -> EdisClient {
+        let store = Arc::new(InMemoryStore::new());
+        store
+            .save("default", &EdisCredentials::new(EMAIL, PASSWORD))
+            .unwrap();
+        EdisClient::with_kvm_suffix(
+            session.uri().parse().unwrap(),
+            order.uri().parse().unwrap(),
+            store,
+            "default".to_owned(),
+            max_response_bytes,
+            "127.0.0.1",
+        )
+        .unwrap()
+    }
+
+    fn client_with_store_at(
+        session: &MockServer,
+        order: &MockServer,
+        store: Arc<dyn CredentialStore>,
+    ) -> EdisClient {
+        EdisClient::with_kvm_suffix(
+            session.uri().parse().unwrap(),
+            order.uri().parse().unwrap(),
+            store,
+            "default".to_owned(),
+            DEFAULT_MAX_RESPONSE_BYTES,
+            "127.0.0.1",
+        )
+        .unwrap()
+    }
+
+    async fn mount_auth(server: &MockServer, body: Value, times: usize) {
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/auth"))
+            .and(BodyContains(&[
+                "email=tester%40example.com",
+                "pw=test-password-LEAKCHECK-1",
+            ]))
+            .respond_with(move |_req: &Request| {
+                // Пароль в query не уходит никогда.
+                ResponseTemplate::new(200).set_body_json(body.clone())
+            })
+            // up_to_n_times обязателен: expect только проверяет число, но не
+            // останавливает матчинг, и второй auth ушёл бы в первый мок.
+            .up_to_n_times(times as u64)
+            .expect(times as u64)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn session_is_cached_and_carried_to_kvm_call() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        // kvm-вызов несёт подпись, kvm_id и valid_until формой; их нет в query.
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/power"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                assert!(body.contains(&format!("signature={SIGNATURE}")), "{body}");
+                assert!(body.contains(&format!("kvm_id={KVM_ID}")), "{body}");
+                assert!(body.contains("valid_until="), "{body}");
+                assert!(!req.url.as_str().contains(SIGNATURE), "{}", req.url);
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let value = client
+            .kvm_call(&session, "/kvm/v2/get/power", &[])
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "success");
+        // Второй ensure_session берёт сессию из кэша: запросов ровно два —
+        // auth и kvm-вызов, третий не добавляет.
+        let _ = client.ensure_session(KVM_ID).await.unwrap();
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_session_triggers_reauth() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        // Первый ответ — уже истёкшая сессия, второй — свежая.
+        mount_auth(
+            &session_server,
+            auth_body(-100, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        // Кладём истёкшую сессию в кэш первого auth-запросом.
+        let _ = client.ensure_session(KVM_ID).await.unwrap();
+        // Истёкшая сессия не переиспользуется: второй вызов пере-входит.
+        let fresh = client.ensure_session(KVM_ID).await.unwrap();
+        assert!(fresh.alive(unix_now()));
+        // Третий вызов снова из кэша: auth-запросов ровно два.
+        let _ = client.ensure_session(KVM_ID).await.unwrap();
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kvm_401_is_session_expired() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/power"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let err = client
+            .kvm_call(&session, "/kvm/v2/get/power", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::SessionExpired), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn ptr_call_injects_api_host_field() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/get/ptr"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                // Поле api_host — адрес сессии (у теста это адрес мока).
+                assert!(body.contains("api_host="), "{body}");
+                assert!(body.contains("127.0.0.1"), "{body}");
+                assert!(body.contains("ip=%5B%22198.51.100.1%22%5D"), "{body}");
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let ip = r#"["198.51.100.1"]"#.to_owned();
+        client
+            .kvm_call(&session, "/get/ptr", &[("ip".to_owned(), ip)])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn order_form_injects_credentials_not_in_query() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/locations"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                assert!(body.contains("email=tester%40example.com"), "{body}");
+                assert!(body.contains("pw=test-password-LEAKCHECK-1"), "{body}");
+                assert!(!req.url.as_str().contains(EMAIL), "{}", req.url);
+                assert!(!req.url.as_str().contains(PASSWORD), "{}", req.url);
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&order_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let value = client
+            .order_call("/kvm/v2/get/locations", false, &[])
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "success");
+        assert_eq!(order_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn order_json_body_carries_typed_params() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/add/upgrade"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["email"], EMAIL, "{body}");
+                assert_eq!(body["pw"], PASSWORD, "{body}");
+                // newpid распознан как число, а не строка.
+                assert_eq!(body["newpid"], json!(1502), "{body}");
+                assert_eq!(body["newbillingcycle"], "monthly", "{body}");
+                ResponseTemplate::new(200).set_body_json(json!({"status": "success"}))
+            })
+            .expect(1)
+            .mount(&order_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        client
+            .order_call(
+                "/kvm/v2/add/upgrade",
+                true,
+                &[
+                    ("kvmid".to_owned(), KVM_ID.to_owned()),
+                    ("newpid".to_owned(), "1502".to_owned()),
+                    ("newbillingcycle".to_owned(), "monthly".to_owned()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn order_401_is_auth_rejected() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/services"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&order_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client
+            .order_call("/kvm/v2/get/services", true, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::AuthRejected), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn rejected_login_is_auth_rejected_without_password() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        // EDIS «отражает» пароль в сообщении ошибки — проверяем вырезание.
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/auth"))
+            .respond_with(|req: &Request| {
+                assert!(!req.url.as_str().contains(PASSWORD), "{}", req.url);
+                ResponseTemplate::new(401).set_body_json(json!({
+                    "error": "Unauthorized",
+                    "code": 401,
+                    "message": format!("bad credentials: {PASSWORD}")
+                }))
+            })
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client.refresh_sessions().await.unwrap_err();
+        assert!(matches!(err, EdisError::AuthRejected), "{err:?}");
+        assert!(!err.to_string().contains(PASSWORD), "{err}");
+        assert!(!format!("{err:?}").contains(PASSWORD), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_fail_without_request() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&session_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&order_server)
+            .await;
+
+        let client = client_with_store_at(
+            &session_server,
+            &order_server,
+            Arc::new(InMemoryStore::new()),
+        );
+        let err = client.refresh_sessions().await.unwrap_err();
+        assert!(matches!(err, EdisError::NoCredentials { .. }), "{err:?}");
+        let err = client
+            .order_call("/kvm/v2/get/locations", false, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::NoCredentials { .. }), "{err:?}");
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
+        assert_eq!(order_server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_kvm_id_is_reported_after_auth() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let err = client
+            .ensure_session("kvm_000000_000000")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::UnknownKvm { .. }), "{err:?}");
+        assert!(err.to_string().contains("order-services"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn foreign_kvm_host_is_rejected_without_request() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = KvmSession {
+            api_host: "evil.example.com".to_owned(),
+            kvm_id: KVM_ID.to_owned(),
+            signature: SIGNATURE.to_owned(),
+            valid_until: unix_now() + 3600,
+            suspended: None,
+            description: None,
+        };
+        let err = client
+            .kvm_call(&session, "/kvm/v2/get/power", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::InvalidHost(_)), "{err:?}");
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn foreign_paths_are_rejected() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&session_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&order_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = KvmSession {
+            api_host: "kvm-test.edisglobal.com".to_owned(),
+            kvm_id: KVM_ID.to_owned(),
+            signature: SIGNATURE.to_owned(),
+            valid_until: unix_now() + 3600,
+            suspended: None,
+            description: None,
+        };
+        for bad in ["/admin", "/kvm/v2/../secret", "/get/other"] {
+            let err = client.kvm_call(&session, bad, &[]).await.unwrap_err();
+            assert!(matches!(err, EdisError::InvalidPath(_)), "{bad}: {err:?}");
+        }
+        for bad in ["/other", "/kvm/v2/../secret"] {
+            let err = client.order_call(bad, false, &[]).await.unwrap_err();
+            assert!(matches!(err, EdisError::InvalidPath(_)), "{bad}: {err:?}");
+        }
+        assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
+        assert_eq!(order_server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn api_error_field_becomes_api_error() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/power"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": "bad state",
+                "code": 500,
+                "message": "no such kvm"
+            })))
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let err = client
+            .kvm_call(&session, "/kvm/v2/get/power", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::Api(_)), "{err:?}");
+        assert!(err.to_string().contains("no such kvm"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_too_large() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/kvm/v2/get/all_details"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": "x".repeat(2000)
+            })))
+            .mount(&session_server)
+            .await;
+
+        let client = client_at(&session_server, &order_server, 1000);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let err = client
+            .kvm_call(&session, "/kvm/v2/get/all_details", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::TooLarge), "{err:?}");
+    }
+
+    #[test]
+    fn session_debug_hides_signature() {
+        let session = KvmSession {
+            api_host: "kvm-test.edisglobal.com".to_owned(),
+            kvm_id: KVM_ID.to_owned(),
+            signature: SIGNATURE.to_owned(),
+            valid_until: unix_now() + 3600,
+            suspended: None,
+            description: None,
+        };
+        let debug = format!("{session:?}");
+        assert!(!debug.contains(SIGNATURE), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn client_debug_does_not_show_secrets() {
+        let client = client_with_store_at(
+            &MockServer::start().await,
+            &MockServer::start().await,
+            Arc::new(InMemoryStore::new()),
+        );
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("password"), "{debug}");
+        assert!(!debug.contains("store"), "{debug}");
+        assert!(!debug.contains("sessions"), "{debug}");
+    }
+
+    #[test]
+    fn parse_sessions_needs_data_object() {
+        assert!(parse_sessions(&json!({"status": "success"})).is_err());
+        let sessions = parse_sessions(&auth_body(3600, "kvm-test.edisglobal.com"))
+            .expect("корректный ответ auth");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].kvm_id, KVM_ID);
+        assert_eq!(sessions[0].api_host, "kvm-test.edisglobal.com");
+    }
+
+    #[test]
+    fn error_message_ignores_success() {
+        assert_eq!(error_message(&json!({"status": "success"})), None);
+        assert_eq!(
+            error_message(&json!({"error": "boom"})),
+            Some("boom".to_owned())
+        );
+        assert_eq!(
+            error_message(&json!({"error": {"code": 5, "message": "msg"}})),
+            Some("msg".to_owned())
+        );
+        // Поле error: null не ошибка.
+        assert_eq!(error_message(&json!({"error": null})), None);
+    }
+}

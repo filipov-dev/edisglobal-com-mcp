@@ -1,0 +1,363 @@
+{
+  "toolsets": [
+    {
+      "slug": "power",
+      "description": "KVM power management: state, on, off, hard and soft reset"
+    },
+    {
+      "slug": "install",
+      "description": "OS images and ISOs: lists, reinstall, mount and unmount, custom ISO"
+    },
+    {
+      "slug": "vps",
+      "description": "VPS information and configuration: details, usage, screenshot, config"
+    },
+    {
+      "slug": "traffic",
+      "description": "Global traffic pool and auto-hydration"
+    },
+    {
+      "slug": "dns",
+      "description": "Reverse DNS (PTR) records"
+    },
+    {
+      "slug": "settings",
+      "description": "VNC access and webhooks"
+    },
+    {
+      "slug": "order",
+      "description": "Order API: services, catalog, balance; ordering, upgrade and cancel"
+    }
+  ],
+  "operations": [
+    {
+      "func": "auth",
+      "toolset": null,
+      "access": "internal",
+      "confirm": false,
+      "summary": "Create an auth session for the account VPS"
+    },
+    {
+      "func": "kvm.power-state",
+      "toolset": "power",
+      "access": "read",
+      "confirm": false,
+      "summary": "Power state of a VPS"
+    },
+    {
+      "func": "kvm.power-on",
+      "toolset": "power",
+      "access": "write",
+      "confirm": false,
+      "summary": "Power on a VPS"
+    },
+    {
+      "func": "kvm.power-off",
+      "toolset": "power",
+      "access": "write",
+      "confirm": false,
+      "summary": "Power off a VPS"
+    },
+    {
+      "func": "kvm.reset",
+      "toolset": "power",
+      "access": "write",
+      "confirm": false,
+      "summary": "Hard reset (cold boot) of a VPS"
+    },
+    {
+      "func": "kvm.soft-reset",
+      "toolset": "power",
+      "access": "write",
+      "confirm": false,
+      "summary": "Soft reset of a VPS"
+    },
+    {
+      "func": "kvm.images",
+      "toolset": "install",
+      "access": "read",
+      "confirm": false,
+      "summary": "List autoinstall OS images"
+    },
+    {
+      "func": "kvm.isos",
+      "toolset": "install",
+      "access": "read",
+      "confirm": false,
+      "summary": "List available ISO images"
+    },
+    {
+      "func": "kvm.reinstall",
+      "toolset": "install",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Reinstall the OS of a VPS; wipes all data"
+    },
+    {
+      "func": "kvm.mount-iso",
+      "toolset": "install",
+      "access": "write",
+      "confirm": false,
+      "summary": "Mount an ISO image on a VPS"
+    },
+    {
+      "func": "kvm.unmount-iso",
+      "toolset": "install",
+      "access": "write",
+      "confirm": false,
+      "summary": "Unmount the ISO from a VPS"
+    },
+    {
+      "func": "kvm.download-iso",
+      "toolset": "install",
+      "access": "write",
+      "confirm": false,
+      "summary": "Add a custom ISO by URL"
+    },
+    {
+      "func": "kvm.config-get",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Show the hardware configuration of a VPS"
+    },
+    {
+      "func": "kvm.config-set",
+      "toolset": "vps",
+      "access": "write",
+      "confirm": false,
+      "summary": "Save the configuration of a VPS"
+    },
+    {
+      "func": "kvm.screenshot",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Screenshot of the VPS console"
+    },
+    {
+      "func": "kvm.details",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Basic details of a VPS"
+    },
+    {
+      "func": "kvm.all-details",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Full details of a VPS"
+    },
+    {
+      "func": "kvm.traffic",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Traffic usage of a VPS"
+    },
+    {
+      "func": "kvm.cpu-usage",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "CPU usage of a VPS"
+    },
+    {
+      "func": "kvm.mount-details",
+      "toolset": "vps",
+      "access": "read",
+      "confirm": false,
+      "summary": "Details of the mounted ISO"
+    },
+    {
+      "func": "kvm.pool-traffic",
+      "toolset": "traffic",
+      "access": "read",
+      "confirm": false,
+      "summary": "Global traffic pool size"
+    },
+    {
+      "func": "kvm.refill-log",
+      "toolset": "traffic",
+      "access": "read",
+      "confirm": false,
+      "summary": "Hydration log of the traffic pool"
+    },
+    {
+      "func": "kvm.autohydration-status",
+      "toolset": "traffic",
+      "access": "read",
+      "confirm": false,
+      "summary": "Auto-hydration status"
+    },
+    {
+      "func": "kvm.autohydration-enable",
+      "toolset": "traffic",
+      "access": "write",
+      "confirm": false,
+      "summary": "Enable auto-hydration from the global pool"
+    },
+    {
+      "func": "kvm.autohydration-disable",
+      "toolset": "traffic",
+      "access": "write",
+      "confirm": false,
+      "summary": "Disable auto-hydration"
+    },
+    {
+      "func": "kvm.pool-assign",
+      "toolset": "traffic",
+      "access": "write",
+      "confirm": false,
+      "summary": "Assign traffic from the global pool"
+    },
+    {
+      "func": "kvm.vnc-status",
+      "toolset": "settings",
+      "access": "read",
+      "confirm": false,
+      "summary": "VNC access status"
+    },
+    {
+      "func": "kvm.vnc-enable",
+      "toolset": "settings",
+      "access": "write",
+      "confirm": false,
+      "summary": "Enable VNC access with a password"
+    },
+    {
+      "func": "kvm.vnc-disable",
+      "toolset": "settings",
+      "access": "write",
+      "confirm": false,
+      "summary": "Disable VNC access"
+    },
+    {
+      "func": "kvm.vnc-keyboard",
+      "toolset": "settings",
+      "access": "write",
+      "confirm": false,
+      "summary": "Set the VNC keyboard language"
+    },
+    {
+      "func": "ptr.get",
+      "toolset": "dns",
+      "access": "read",
+      "confirm": false,
+      "summary": "Get PTR (reverse DNS) records"
+    },
+    {
+      "func": "ptr.set",
+      "toolset": "dns",
+      "access": "write",
+      "confirm": false,
+      "summary": "Set PTR (reverse DNS) records"
+    },
+    {
+      "func": "ptr.delete",
+      "toolset": "dns",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Delete PTR (reverse DNS) records"
+    },
+    {
+      "func": "hooks.get",
+      "toolset": "settings",
+      "access": "read",
+      "confirm": false,
+      "summary": "List webhooks"
+    },
+    {
+      "func": "hooks.set",
+      "toolset": "settings",
+      "access": "write",
+      "confirm": false,
+      "summary": "Set a traffic-threshold webhook"
+    },
+    {
+      "func": "hooks.delete",
+      "toolset": "settings",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Delete a webhook"
+    },
+    {
+      "func": "order.services",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "List account services with kvm ids"
+    },
+    {
+      "func": "order.locations",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "List VPS locations"
+    },
+    {
+      "func": "order.products",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "List VPS plans for a location"
+    },
+    {
+      "func": "order.billingcycles",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "List billing cycles"
+    },
+    {
+      "func": "order.paymentmethods",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "List payment methods"
+    },
+    {
+      "func": "order.balance",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "Account balance"
+    },
+    {
+      "func": "order.serviceid",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "Service id from a KVM id"
+    },
+    {
+      "func": "order.kvmid",
+      "toolset": "order",
+      "access": "read",
+      "confirm": false,
+      "summary": "KVM id from a service id"
+    },
+    {
+      "func": "order.create",
+      "toolset": "order",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Order a new VPS; creates a real order and invoice"
+    },
+    {
+      "func": "order.upgrade",
+      "toolset": "order",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Upgrade a VPS to another plan"
+    },
+    {
+      "func": "order.cancel",
+      "toolset": "order",
+      "access": "destructive",
+      "confirm": true,
+      "summary": "Cancel a VPS service"
+    }
+  ]
+}

@@ -1,0 +1,867 @@
+{
+  "apis": {
+    "session": "https://session.edisglobal.com",
+    "kvm": "https://api-host.edisglobal.com",
+    "order": "https://order.edisglobal.com"
+  },
+  "funcs": [
+    {
+      "api": "session",
+      "name": "auth",
+      "method": "POST",
+      "path": "/kvm/v2/get/auth",
+      "params": [
+        {
+          "name": "email",
+          "location": "form",
+          "required": true,
+          "description": "Client portal email"
+        },
+        {
+          "name": "pw",
+          "location": "form",
+          "required": true,
+          "description": "Client portal password"
+        },
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": false,
+          "description": "Limit the session to one KVM VPS; omitted - the session covers all account VPS"
+        }
+      ],
+      "description": "Create an auth session; returns api_host, signature and valid_until per VPS. Internal: used by the client, not a tool."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.power-state",
+      "method": "POST",
+      "path": "/kvm/v2/get/power",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Power state of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.power-on",
+      "method": "POST",
+      "path": "/kvm/v2/set/poweron",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Power on the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.power-off",
+      "method": "POST",
+      "path": "/kvm/v2/set/poweroff",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Power off the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.reset",
+      "method": "POST",
+      "path": "/kvm/v2/set/reset",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Hard reset (cold boot): the hypervisor process restarts immediately, unsaved data is lost."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.soft-reset",
+      "method": "POST",
+      "path": "/kvm/v2/set/soft_reset",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Soft reset of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.images",
+      "method": "POST",
+      "path": "/kvm/v2/get/images",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "List of autoinstall OS images; image names feed kvm-reinstall."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.isos",
+      "method": "POST",
+      "path": "/kvm/v2/get/isos",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "List of available ISO images; names feed kvm-mount-iso."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.reinstall",
+      "method": "POST",
+      "path": "/kvm/v2/set/reinstall",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "image",
+          "location": "form",
+          "required": true,
+          "description": "OS image name from `kvm-images`"
+        },
+        {
+          "name": "password",
+          "location": "form",
+          "required": true,
+          "description": "Root password for the new installation"
+        },
+        {
+          "name": "cloudinit_user_data",
+          "location": "form",
+          "required": false,
+          "description": "Optional cloud-init user data (YAML) for supported images; may replace password"
+        }
+      ],
+      "description": "Reinstall the operating system: WIPES ALL DATA on the VPS. Completes in minutes, no credentials email."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.mount-iso",
+      "method": "POST",
+      "path": "/kvm/v2/set/mount",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "iso",
+          "location": "form",
+          "required": true,
+          "description": "ISO name from `kvm-isos`"
+        },
+        {
+          "name": "force_reset",
+          "location": "form",
+          "required": false,
+          "description": "yes to reset the VPS and boot from the ISO after mounting; default no"
+        }
+      ],
+      "description": "Mount an ISO image on the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.unmount-iso",
+      "method": "POST",
+      "path": "/kvm/v2/set/umount",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Unmount the ISO from the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.download-iso",
+      "method": "POST",
+      "path": "/kvm/v2/set/download_iso",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "url",
+          "location": "form",
+          "required": true,
+          "description": "HTTP(S) URL of an ISO file to add to the ISO list"
+        }
+      ],
+      "description": "Download a custom ISO from a URL."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.config-get",
+      "method": "POST",
+      "path": "/kvm/v2/get/config",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Current hardware configuration of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.config-set",
+      "method": "POST",
+      "path": "/kvm/v2/set/config",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "operation",
+          "location": "form",
+          "required": true,
+          "description": "enable_auto_hydration, disable_auto_hydration or update_settings"
+        },
+        {
+          "name": "config",
+          "location": "form",
+          "required": true,
+          "description": "JSON object with configuration settings, e.g. {\"auto_hydration\":300}"
+        }
+      ],
+      "description": "Save the configuration of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.screenshot",
+      "method": "POST",
+      "path": "/kvm/v2/get/screenshot",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Screenshot of the VPS console (VNC)."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.details",
+      "method": "POST",
+      "path": "/kvm/v2/get/details",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Basic details of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.all-details",
+      "method": "POST",
+      "path": "/kvm/v2/get/all_details",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Full details of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.traffic",
+      "method": "POST",
+      "path": "/kvm/v2/get/traffic",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Traffic usage of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.cpu-usage",
+      "method": "POST",
+      "path": "/kvm/v2/get/cpu_usage",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "CPU usage of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.mount-details",
+      "method": "POST",
+      "path": "/kvm/v2/get/mount",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Details of the currently mounted ISO."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.pool-traffic",
+      "method": "POST",
+      "path": "/kvm/v2/get/pool_traffic",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Global traffic pool size of the account."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.refill-log",
+      "method": "POST",
+      "path": "/kvm/v2/get/refill_log",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "query",
+          "location": "form",
+          "required": false,
+          "description": "Filter of the hydration log: client or kvm"
+        }
+      ],
+      "description": "Hydration log of the traffic pool."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.autohydration-status",
+      "method": "POST",
+      "path": "/kvm/v2/get/autohydration_status",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Auto-hydration status of the traffic pool."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.autohydration-enable",
+      "method": "POST",
+      "path": "/kvm/v2/set/autohydration_enable",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "config",
+          "location": "form",
+          "required": false,
+          "description": "JSON with hydration settings, e.g. {\"auto_hydration\":300}"
+        }
+      ],
+      "description": "Enable auto-hydration of the VPS from the global traffic pool."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.autohydration-disable",
+      "method": "POST",
+      "path": "/kvm/v2/set/autohydration_disable",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "config",
+          "location": "form",
+          "required": false,
+          "description": "JSON with hydration settings"
+        }
+      ],
+      "description": "Disable auto-hydration of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.pool-assign",
+      "method": "POST",
+      "path": "/kvm/v2/set/additional_pool_traffic",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "traffic",
+          "location": "form",
+          "required": true,
+          "description": "Traffic in GB to assign from the global pool"
+        }
+      ],
+      "description": "Assign traffic resources from the global pool to the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.vnc-status",
+      "method": "POST",
+      "path": "/kvm/v2/get/vnc/status",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "VNC access status of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.vnc-enable",
+      "method": "POST",
+      "path": "/kvm/v2/set/vnc/enable",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "vnc_pw",
+          "location": "form",
+          "required": true,
+          "description": "Password to set for the VNC connection"
+        }
+      ],
+      "description": "Enable VNC access with a password."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.vnc-disable",
+      "method": "POST",
+      "path": "/kvm/v2/set/vnc/disable",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "Disable VNC access."
+    },
+    {
+      "api": "kvm",
+      "name": "kvm.vnc-keyboard",
+      "method": "POST",
+      "path": "/kvm/v2/set/vnc/keyboard",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "vnc_keyboard",
+          "location": "form",
+          "required": true,
+          "description": "Keyboard language: en-us, de, sv, fr or it"
+        }
+      ],
+      "description": "Set the VNC keyboard language."
+    },
+    {
+      "api": "kvm",
+      "name": "ptr.get",
+      "method": "POST",
+      "path": "/get/ptr",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "ip",
+          "location": "form",
+          "required": true,
+          "description": "JSON array of IP addresses, e.g. [\"198.51.100.1\"]"
+        }
+      ],
+      "description": "PTR (reverse DNS) records of the VPS IPs. The client adds the api_host field itself."
+    },
+    {
+      "api": "kvm",
+      "name": "ptr.set",
+      "method": "POST",
+      "path": "/set/ptr",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "ip",
+          "location": "form",
+          "required": true,
+          "description": "JSON object mapping IPs to hostnames, e.g. {\"198.51.100.1\":\"host.example.com\"}"
+        }
+      ],
+      "description": "Set PTR (reverse DNS) records. The client adds the api_host field itself."
+    },
+    {
+      "api": "kvm",
+      "name": "ptr.delete",
+      "method": "POST",
+      "path": "/del/ptr",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "ip",
+          "location": "form",
+          "required": true,
+          "description": "JSON array of IP addresses whose PTR records are deleted"
+        }
+      ],
+      "description": "Delete PTR (reverse DNS) records. The client adds the api_host field itself."
+    },
+    {
+      "api": "kvm",
+      "name": "hooks.get",
+      "method": "POST",
+      "path": "/kvm/v2/hooks/get",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        }
+      ],
+      "description": "All webhooks of the VPS."
+    },
+    {
+      "api": "kvm",
+      "name": "hooks.set",
+      "method": "POST",
+      "path": "/kvm/v2/hooks/set",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "callback_method",
+          "location": "form",
+          "required": true,
+          "description": "HTTP method of the callback: post or get"
+        },
+        {
+          "name": "callback_url",
+          "location": "form",
+          "required": true,
+          "description": "HTTP(S) URL receiving the callback"
+        },
+        {
+          "name": "type",
+          "location": "form",
+          "required": true,
+          "description": "Hook type; only traffic is allowed"
+        },
+        {
+          "name": "trigger_value",
+          "location": "form",
+          "required": true,
+          "description": "Traffic percentage (e.g. 80) or demo for an immediate test callback"
+        },
+        {
+          "name": "callback_user",
+          "location": "form",
+          "required": false,
+          "description": "Optional username for callback authentication"
+        },
+        {
+          "name": "callback_pw",
+          "location": "form",
+          "required": false,
+          "description": "Optional password for callback authentication"
+        }
+      ],
+      "description": "Set a traffic-threshold webhook."
+    },
+    {
+      "api": "kvm",
+      "name": "hooks.delete",
+      "method": "POST",
+      "path": "/kvm/v2/hooks/del",
+      "params": [
+        {
+          "name": "kvm_id",
+          "location": "form",
+          "required": true,
+          "description": "KVM VPS id (from `order-services`)"
+        },
+        {
+          "name": "id",
+          "location": "form",
+          "required": true,
+          "description": "Webhook id from `hooks-get`"
+        }
+      ],
+      "description": "Delete a webhook of the VPS."
+    },
+    {
+      "api": "order",
+      "name": "order.services",
+      "method": "POST",
+      "path": "/kvm/v2/get/services",
+      "json": true,
+      "params": [],
+      "description": "Services of the account: service_id, kvm_id, status, plan, location, dates. Source of kvm_id for kvm tools. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.locations",
+      "method": "POST",
+      "path": "/kvm/v2/get/locations",
+      "params": [],
+      "description": "Available VPS locations with out_of_stock flags. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.products",
+      "method": "POST",
+      "path": "/kvm/v2/get/products",
+      "params": [
+        {
+          "name": "location_id",
+          "location": "form",
+          "required": true,
+          "description": "Location id from `order-locations`"
+        }
+      ],
+      "description": "VPS plans for a location: pids, OS ids, addon ids. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.billingcycles",
+      "method": "POST",
+      "path": "/kvm/v2/get/billingcycles",
+      "params": [],
+      "description": "Available billing cycles. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.paymentmethods",
+      "method": "POST",
+      "path": "/kvm/v2/get/paymentmethods",
+      "params": [],
+      "description": "Available payment methods. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.balance",
+      "method": "POST",
+      "path": "/kvm/v2/get/account-balance",
+      "params": [],
+      "description": "Credit balance of the account. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.serviceid",
+      "method": "POST",
+      "path": "/kvm/v2/get/serviceid",
+      "params": [
+        {
+          "name": "kvmid",
+          "location": "form",
+          "required": true,
+          "description": "KVM instance id"
+        }
+      ],
+      "description": "Service id for a KVM instance. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.kvmid",
+      "method": "POST",
+      "path": "/kvm/v2/get/kvmid",
+      "params": [
+        {
+          "name": "serviceid",
+          "location": "form",
+          "required": true,
+          "description": "Service id"
+        }
+      ],
+      "description": "KVM instance id for a service. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.create",
+      "method": "POST",
+      "path": "/kvm/v2/add/order",
+      "params": [
+        {
+          "name": "order",
+          "location": "form",
+          "required": true,
+          "description": "JSON-encoded order: billingcycle, paymentmethod, applycredit, item[] with pid, os, hostname, addons"
+        }
+      ],
+      "description": "Order a new VPS: creates a REAL order and invoice; EDIS has no sandbox. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.upgrade",
+      "method": "POST",
+      "path": "/kvm/v2/add/upgrade",
+      "json": true,
+      "params": [
+        {
+          "name": "kvmid",
+          "location": "body",
+          "required": true,
+          "description": "KVM instance id"
+        },
+        {
+          "name": "newpid",
+          "location": "body",
+          "required": true,
+          "description": "New product id, within the same location"
+        },
+        {
+          "name": "newbillingcycle",
+          "location": "body",
+          "required": true,
+          "description": "Billing cycle of the upgraded product"
+        },
+        {
+          "name": "newpaymentmethod",
+          "location": "body",
+          "required": true,
+          "description": "Payment method of the upgrade"
+        }
+      ],
+      "description": "Upgrade a VPS to another plan; changes the invoice. Credentials are supplied by the server."
+    },
+    {
+      "api": "order",
+      "name": "order.cancel",
+      "method": "POST",
+      "path": "/kvm/v2/cancel/product",
+      "params": [
+        {
+          "name": "kvmid",
+          "location": "form",
+          "required": false,
+          "description": "KVM id to cancel; used when the service id is unknown"
+        },
+        {
+          "name": "serviceid",
+          "location": "form",
+          "required": false,
+          "description": "Service id to cancel; used when the KVM id is unknown"
+        },
+        {
+          "name": "type",
+          "location": "form",
+          "required": true,
+          "description": "Immediate or End of Billing Period"
+        }
+      ],
+      "description": "Cancel a VPS service. Credentials are supplied by the server."
+    }
+  ]
+}
