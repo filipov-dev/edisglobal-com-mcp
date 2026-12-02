@@ -23,6 +23,10 @@ BIN_NAME="edisglobal-com-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.1.3 edisglobal-com-mcp-v0.1.3-macos-universal.tar.gz 59c6047ab3ab75b33e0a8448582987888d4226f79bb7a319aa4173567f861765 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-macos-universal.tar.gz
+v0.1.3 edisglobal-com-mcp-v0.1.3-linux-x86_64.tar.gz bc83b7826b82f7869660a1b45209b5b8cfc9cedbffa35e0192636917d6e5ce46 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-linux-x86_64.tar.gz
+v0.1.3 edisglobal-com-mcp-v0.1.3-linux-aarch64.tar.gz 2dee0098aee5df9b64172706c46c220822eae17f797f97ec53f52f74c02d799f https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-linux-aarch64.tar.gz
+v0.1.3 SHA256SUMS - https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/SHA256SUMS
 v0.1.2 edisglobal-com-mcp-v0.1.2-macos-universal.tar.gz be38ad459671c58b420a2ea698e7c73a19fd5b2221975b4576db5ca5fa54aa72 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.2/edisglobal-com-mcp-v0.1.2-macos-universal.tar.gz
 v0.1.2 edisglobal-com-mcp-v0.1.2-linux-x86_64.tar.gz 2a9a723595c3d9839c1beccdfb2ad40ecf60d1765c62d032e390cc378da7b3d8 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.2/edisglobal-com-mcp-v0.1.2-linux-x86_64.tar.gz
 v0.1.2 edisglobal-com-mcp-v0.1.2-linux-aarch64.tar.gz 5e07a5fa07b2963b79c7026647b40d6e02089b9294a0c8db71aae0dc23220737 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.2/edisglobal-com-mcp-v0.1.2-linux-aarch64.tar.gz
