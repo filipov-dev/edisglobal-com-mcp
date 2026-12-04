@@ -1,43 +1,27 @@
 //! Снимок спецификации API кабинета EDIS Global.
 //!
-//! Кабинет описан тремя сущностями, и все они описаны одним снимком:
+//! Кабинет описан четырьмя сущностями, и все они описаны одним снимком:
 //! - `session` — сервер аутентификации (`session.edisglobal.com`): единственная
 //!   функция auth, выдающая на каждый KVM VPS сессию (`api_host`, `signature`,
-//!   `valid_until`);
+//!   `valid_until`); в инструменты не превращается ([`AUTH_PATH`] — для клиента);
 //! - `kvm` — Management API: питание, ISO, переустановка, трафик-пул, VNC, PTR,
-//!   webhooks. Базовый адрес динамический — `api_host` из ответа auth, поэтому в
-//!   каталоге `apis.kvm` — плейсхолдер, который клиент подменяет рабочим хостом;
+//!   webhooks. Базовый адрес динамический — `api_host` из ответа auth;
 //! - `order` — Order API (`order.edisglobal.com`): каталог тарифов и локаций,
-//!   баланс, заказы; email и пароль клиент добавляет сам, в схемах их нет.
+//!   баланс, заказы; email и пароль клиент добавляет сам, в схемах их нет;
+//! - `looking-glass` — публичный Looking Glass с узлов EDIS, без аутентификации.
 //!
-//! Функции описаны каталогом `spec/catalog.json` (по каждой — API, метод,
-//! путь-шаблон и параметры из публичной документации EDIS), а превращение функций
-//! в MCP-инструменты задано дополнением `spec/overlay.json` (наборы, уровни
-//! доступа, `confirm`, описания). Типы этого модуля — контракт между снимком,
-//! генератором (`build.rs`) и исполнителями запросов. Правила ведения снимка —
-//! в `spec/README.md`.
-//!
-//! Ошибки снимка ловятся сборкой: `build.rs` проверяет, что каждая операция
-//! дополнения ссылается на функцию каталога и набор инструментов, поэтому
-//! разбор снимка здесь паникует только на JSON, который сборка отследила бы
-//! раньше.
+//! Функции описаны каталогом `spec/catalog.json`, превращение функций в MCP-инструменты
+//! задано дополнением `spec/overlay.json` (наборы, уровни доступа, `confirm`, описания).
+//! `build.rs` проверяет снимок и генерирует из него статические таблицы этого модуля
+//! ([`operations`], [`toolsets`]) — контракт между снимком, ядром инструментов и
+//! клиентом. Правила ведения снимка — в `spec/README.md`.
 
-use std::collections::BTreeMap;
-
-use serde::Deserialize;
-
-/// Уровень доступа операции.
-///
-/// Уровни упорядочены: `Read < Write < Destructive`; [`AccessLevel::Internal`] —
-/// служебная операция (auth), в MCP-инструменты не превращается и в проверке
-/// уровней доступа профиля не участвует.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Уровень доступа операции. Уровни упорядочены: `Read < Write < Destructive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AccessLevel {
     Read,
     Write,
     Destructive,
-    Internal,
 }
 
 impl AccessLevel {
@@ -46,38 +30,33 @@ impl AccessLevel {
         required <= self
     }
 
-    /// Строчное имя уровня: `read`, `write`, `destructive` или `internal`.
+    /// Строчное имя уровня: `read`, `write` или `destructive`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
             Self::Destructive => "destructive",
-            Self::Internal => "internal",
         }
     }
 }
 
 /// Какая из сущностей кабинета выполняет функцию.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Api {
     /// Сервер аутентификации: `session.edisglobal.com`.
     Session,
-    /// Management API: питание, ISO, переустановка и прочее управление VPS.
-    /// Базовый адрес — динамический `api_host` из ответа auth.
+    /// Management API: управление VPS. Базовый адрес — `api_host` из ответа auth.
     Kvm,
     /// Order API: каталог, баланс, заказы — `order.edisglobal.com`.
     Order,
-    /// Looking Glass API: ping, TCP port, MTR, traceroute с узлов EDIS.
-    /// Публичный API без аутентификации; узел задаётся параметром `node`
-    /// (например `at.edisglobal.com`), базовый адрес в каталоге — плейсхолдер.
-    #[serde(rename = "looking-glass")]
+    /// Looking Glass API: ping, TCP port, MTR, traceroute с узлов EDIS. Публичный API без
+    /// аутентификации; узел задаётся параметром `node`.
     LookingGlass,
 }
 
 impl Api {
-    /// Ключ базового адреса в каталоге (`apis`).
-    pub fn base_key(self) -> &'static str {
+    /// Имя сущности в аргументах `api_request` и ответах `api_search`.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Session => "session",
             Self::Kvm => "kvm",
@@ -85,137 +64,165 @@ impl Api {
             Self::LookingGlass => "looking-glass",
         }
     }
+
+    /// Сущность по имени ([`Api::as_str`]); `session` извне не вызывается.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "kvm" => Some(Self::Kvm),
+            "order" => Some(Self::Order),
+            "looking-glass" => Some(Self::LookingGlass),
+            _ => None,
+        }
+    }
+}
+
+/// HTTP-метод функции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    Get,
+    Post,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Delete => "DELETE",
+        }
+    }
 }
 
 /// Где передаётся параметр функции.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamLocation {
     /// Строка запроса (после `?` в URL).
     Query,
-    /// Тело POST-формы (`application/x-www-form-urlencoded`); пароль уходит
-    /// только в форме auth, не в query.
+    /// Тело POST-формы (`application/x-www-form-urlencoded` или multipart).
     Form,
     /// Подстановка в путь-шаблон функции (`{...}`).
     Path,
-    /// JSON-тело запроса (функции order API с `json: true`).
+    /// JSON-тело запроса (функции с `json: true`).
     Body,
 }
 
-/// Параметр функции из каталога.
-#[derive(Debug, Clone, Deserialize)]
+/// Вид значения параметра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    /// Строка (числа и JSON агент тоже передаёт строкой или значением).
+    String,
+    /// Путь к локальному файлу: файл читает сервер, путь проверяет политика файлов.
+    File,
+}
+
+/// Параметр функции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamDef {
-    /// Имя параметра в запросе.
-    pub name: String,
+    pub name: &'static str,
     pub location: ParamLocation,
     pub required: bool,
-    pub description: String,
+    pub kind: ParamKind,
+    pub description: &'static str,
 }
 
-/// Функция кабинета из каталога снимка.
-#[derive(Debug, Clone, Deserialize)]
-pub struct FuncDef {
-    /// Какая сущность выполняет функцию.
+/// Набор инструментов из файла-дополнения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolsetDef {
+    /// Короткое имя набора.
+    pub slug: &'static str,
+    /// Описание набора (на английском, как тексты для агента).
+    pub description: &'static str,
+}
+
+/// Операция снимка: функция кабинета, которая становится MCP-инструментом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationDef {
+    /// Имя инструмента: `kvm_power_state`.
+    pub tool_name: &'static str,
+    /// Имя функции в снимке: `kvm.power-state`.
+    pub func: &'static str,
+    /// Имя инструмента до версии 0.2.0: `kvm-power-state`.
+    pub legacy_name: &'static str,
     pub api: Api,
-    /// Имя функции: синтетическое имя инструмента (`kvm.power-state`,
-    /// `order.services`, ...); auth — единственная именованная по эндпоинту.
-    pub name: String,
-    /// HTTP-метод: на снимке EDIS все функции — POST.
-    pub method: String,
+    pub method: HttpMethod,
     /// Путь запроса на базовом адресе сущности.
-    pub path: String,
-    pub params: Vec<ParamDef>,
-    /// Тело уходит JSON-объектом, а не формой (`get/services`, `add/upgrade`,
-    /// `lg.probes`).
-    #[serde(default)]
+    pub path: &'static str,
+    pub params: &'static [ParamDef],
+    /// Тело уходит JSON-объектом, а не формой.
     pub json: bool,
-    /// Тело уходит multipart/form-data (`upload_qcow2`, `standard_ip_change`):
-    /// то же, что form-параметры, но multipart-кодированием.
-    #[serde(default)]
+    /// Тело уходит multipart/form-data (загрузка qcow2, смена IP).
     pub multipart: bool,
-    pub description: String,
+    pub access: AccessLevel,
+    pub toolset: &'static str,
+    /// Опасная операция: инструмент требует `confirm: true` и без него ничего не отправляет.
+    pub confirm: bool,
+    /// Короткое описание для агента (на английском).
+    pub summary: &'static str,
+    /// Подробности из документации EDIS (на английском).
+    pub description: &'static str,
+    /// JSON-схема аргументов инструмента (без `jq`, его добавляет ядро).
+    pub input_schema: &'static str,
 }
 
-impl FuncDef {
+impl OperationDef {
     /// Параметр по имени.
-    pub fn param(&self, name: &str) -> Option<&ParamDef> {
+    pub fn param(&self, name: &str) -> Option<&'static ParamDef> {
         self.params.iter().find(|param| param.name == name)
     }
 }
 
-/// Набор инструментов из файла-дополнения.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ToolsetDef {
-    /// Короткое имя набора для выбора включённых наборов.
-    pub slug: String,
-    /// Описание набора (на английском, как тексты для агента).
-    pub description: String,
+mod generated {
+    use super::*;
+
+    include!(concat!(env!("OUT_DIR"), "/operations.rs"));
 }
 
-/// Операция файла-дополнения: функция кабинета, превращаемая в MCP-инструмент.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OperationSpec {
-    /// Имя функции каталога.
-    pub func: String,
-    /// Набор инструментов; у внутренних операций (`access = internal`) набора нет.
-    pub toolset: Option<String>,
-    pub access: AccessLevel,
-    /// Разрушающая операция: инструмент требует обязательный логический
-    /// аргумент `confirm: true` и без него ничего не выполняет.
-    #[serde(default)]
-    pub confirm: bool,
-    /// Описание MCP-инструмента (на английском).
-    pub summary: String,
+pub use generated::AUTH_PATH;
+
+/// Операции снимка в порядке файла-дополнения (без внутренней `auth`).
+pub fn operations() -> &'static [OperationDef] {
+    generated::OPERATIONS
 }
 
-/// Каталог функций кабинета (`spec/catalog.json`).
-#[derive(Debug, Clone, Deserialize)]
-pub struct Catalog {
-    /// Базовые адреса сущностей по ключу [`Api::base_key`]. `apis.kvm` —
-    /// плейсхолдер: рабочий хост kvm клиент берёт из ответа auth.
-    pub apis: BTreeMap<String, String>,
-    pub funcs: Vec<FuncDef>,
+/// Наборы инструментов в порядке файла-дополнения.
+pub fn toolsets() -> &'static [ToolsetDef] {
+    generated::TOOLSETS
 }
 
-impl Catalog {
-    /// Базовый адрес сущности. Паника допустима: сборка проверяет, что каждая
-    /// функция ссылается на описанный в каталоге API.
-    pub fn base_of(&self, api: Api) -> &str {
-        self.apis
-            .get(api.base_key())
-            .expect("apis: базовый адрес API из снимка")
-    }
+/// Операция по имени инструмента.
+pub fn find(tool_name: &str) -> Option<&'static OperationDef> {
+    operations().iter().find(|op| op.tool_name == tool_name)
 }
 
-/// Файл-дополнение (`spec/overlay.json`): наборы инструментов и операции.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Overlay {
-    pub toolsets: Vec<ToolsetDef>,
-    pub operations: Vec<OperationSpec>,
+/// Операция по прежнему имени инструмента (`kvm-power-state`) или имени функции
+/// (`kvm.power-state`).
+pub fn find_legacy(name: &str) -> Option<&'static OperationDef> {
+    operations()
+        .iter()
+        .find(|op| op.legacy_name == name || op.func == name)
 }
 
-const CATALOG_SNAPSHOT: &str = include_str!("../spec/catalog.json");
-const OVERLAY_SNAPSHOT: &str = include_str!("../spec/overlay.json");
-
-/// Разбор каталога из текста снимка. Паника допустима: корректность снимка
-/// проверяет сборка, до запуска сервера некорректный код не доходит.
-pub(crate) fn parse_catalog(raw: &str) -> Catalog {
-    serde_json::from_str(raw).expect("spec/catalog.json: некорректный снимок спецификации")
+/// Набор по slug.
+pub fn find_toolset(slug: &str) -> Option<&'static ToolsetDef> {
+    toolsets().iter().find(|toolset| toolset.slug == slug)
 }
 
-/// Разбор файла-дополнения из текста снимка; см. [`parse_catalog`].
-pub(crate) fn parse_overlay(raw: &str) -> Overlay {
-    serde_json::from_str(raw).expect("spec/overlay.json: некорректный снимок спецификации")
+/// Операция сущности `api` с путём `path` (для уровня доступа `api_request`).
+pub fn find_route(api: Api, path: &str) -> Option<&'static OperationDef> {
+    operations()
+        .iter()
+        .find(|op| op.api == api && op.path == path)
 }
 
-/// Каталог функций из снимка спецификации.
-pub fn load_catalog() -> Catalog {
-    parse_catalog(CATALOG_SNAPSHOT)
-}
-
-/// Файл-дополнение из снимка спецификации.
-pub fn load_overlay() -> Overlay {
-    parse_overlay(OVERLAY_SNAPSHOT)
+/// Базовый адрес сущности из снимка. У `kvm` это плейсхолдер (рабочий хост — из сессии), у
+/// `looking-glass` — узел по умолчанию.
+pub fn base_url(api: Api) -> &'static str {
+    generated::BASES
+        .iter()
+        .find(|(known, _)| *known == api)
+        .map(|(_, base)| *base)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -228,74 +235,63 @@ mod tests {
         assert!(AccessLevel::Write.allows(AccessLevel::Read));
         assert!(!AccessLevel::Read.allows(AccessLevel::Write));
         assert!(!AccessLevel::Write.allows(AccessLevel::Destructive));
-        // Внутренние операции ни один уровень доступа профиля не разрешает.
-        assert!(!AccessLevel::Destructive.allows(AccessLevel::Internal));
-    }
-
-    #[test]
-    fn access_level_names() {
-        assert_eq!(AccessLevel::Read.as_str(), "read");
-        assert_eq!(AccessLevel::Write.as_str(), "write");
         assert_eq!(AccessLevel::Destructive.as_str(), "destructive");
-        assert_eq!(AccessLevel::Internal.as_str(), "internal");
     }
 
     #[test]
-    fn snapshot_loads() {
-        let catalog = load_catalog();
-        assert_eq!(
-            catalog.base_of(Api::Session),
-            "https://session.edisglobal.com"
-        );
-        assert_eq!(catalog.base_of(Api::Order), "https://order.edisglobal.com");
+    fn snapshot_tables() {
+        assert_eq!(base_url(Api::Session), "https://session.edisglobal.com");
+        assert_eq!(base_url(Api::Order), "https://order.edisglobal.com");
+        assert_eq!(AUTH_PATH, "/kvm/v2/get/auth");
 
-        // auth — единственная функция сущности session, параметры — форма.
-        let auth = catalog
-            .funcs
-            .iter()
-            .find(|func| func.name == "auth")
-            .expect("функция auth в снимке");
-        assert_eq!(auth.api, Api::Session);
-        assert_eq!(auth.path, "/kvm/v2/get/auth");
-        assert_eq!(
-            auth.param("pw").map(|param| param.location),
-            Some(ParamLocation::Form)
-        );
-
-        // kvm-функции несут kvm_id, json-функции order помечены.
-        let power = catalog
-            .funcs
-            .iter()
-            .find(|func| func.name == "kvm.power-state")
-            .expect("kvm.power-state в снимке");
+        let power = find("kvm_power_state").unwrap();
         assert_eq!(power.api, Api::Kvm);
         assert_eq!(power.path, "/kvm/v2/get/power");
-        assert!(
-            power.param("kvm_id").is_some_and(|param| param.required),
-            "у kvm-функции должен быть kvm_id"
-        );
-        let services = catalog
-            .funcs
-            .iter()
-            .find(|func| func.name == "order.services")
-            .expect("order.services в снимке");
-        assert_eq!(services.api, Api::Order);
-        assert!(services.json, "order.services уходит JSON-телом");
+        assert_eq!(power.legacy_name, "kvm-power-state");
+        assert!(power.param("kvm_id").is_some_and(|param| param.required));
+        assert_eq!(find_legacy("kvm-power-state"), Some(power));
+        assert_eq!(find_legacy("kvm.power-state"), Some(power));
+        assert_eq!(find_route(Api::Kvm, "/kvm/v2/get/power"), Some(power));
+        assert!(find_route(Api::Order, "/kvm/v2/get/power").is_none());
 
-        let overlay = load_overlay();
-        assert!(
-            overlay
-                .toolsets
-                .iter()
-                .any(|toolset| toolset.slug == "power")
-        );
-        // Переустановка — destructive с подтверждением.
-        let reinstall = overlay
-            .operations
-            .iter()
-            .find(|op| op.func == "kvm.reinstall")
-            .expect("kvm.reinstall в дополнении");
+        let services = find("order_services").unwrap();
+        assert!(services.json);
+        let reinstall = find("kvm_reinstall").unwrap();
         assert_eq!(reinstall.access, AccessLevel::Destructive);
         assert!(reinstall.confirm);
+        let disk = find("kvm_replace_disk").unwrap();
+        assert!(disk.multipart);
+        assert_eq!(
+            disk.param("file").map(|param| param.kind),
+            Some(ParamKind::File)
+        );
+        assert!(find_toolset("power").is_some());
+        assert!(
+            operations()
+                .iter()
+                .all(|op| find_toolset(op.toolset).is_some())
+        );
+    }
+
+    #[test]
+    fn schemas_are_json_objects() {
+        for op in operations() {
+            let schema: serde_json::Value = serde_json::from_str(op.input_schema).unwrap();
+            assert_eq!(schema["type"], "object", "{}", op.tool_name);
+            let required = schema["required"].as_array().unwrap();
+            assert_eq!(
+                required.iter().any(|name| name == "confirm"),
+                op.confirm,
+                "{}",
+                op.tool_name
+            );
+            assert!(
+                op.tool_name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{}",
+                op.tool_name
+            );
+        }
     }
 }

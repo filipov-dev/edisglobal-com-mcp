@@ -1,15 +1,21 @@
 # edisglobal-com-mcp
 
-MCP-сервер и CLI для кабинета хостинга [EDIS Global](https://www.edisglobal.com). Даёт Claude Code, Codex и другим MCP-клиентам управлять аккаунтом: питание и ISO VPS, переустановка ОС, трафик-пул, VNC, reverse DNS, webhooks, услуги и каталог заказов, баланс.
+MCP-сервер и CLI для кабинета хостинга [EDIS Global](https://www.edisglobal.com). Даёт Claude Code, Codex и другим MCP-клиентам управлять аккаунтом: питание и ISO VPS, переустановка ОС и замена диска, трафик-пул, VNC, reverse DNS, webhooks, услуги, каталог и заказы, баланс, а также сетевую диагностику Looking Glass.
 
-- **Инструменты генерируются при сборке** из снимка спецификации (`crates/edisglobal-com-api/spec/`), составленного из публичной документации EDIS (docs.edisglobal.com, OpenAPI): каждая функция кабинета становится инструментом только с записью в дополнении — с набором, уровнем доступа и описанием для агента.
-- **Только чтение по умолчанию.** Уровень доступа профиля — `read`, `write` или `destructive`; write- и destructive-инструменты регистрируются только на соответствующем уровне. На macOS права сверх чтения действуют только после одобрения владельцем (Touch ID или пароль).
-- **Профили и учётные данные — только в TUI.** Первый запуск `edisglobal-com-mcp ui` создаёт профиль: email, пароль (скрытый ввод), проверка входа реальным auth-запросом и уровень доступа. Пароль хранится только в системном хранилище (macOS Keychain, Secret Service в Linux, Credential Manager в Windows); ни переменные окружения, ни `.env`, ни конфигурация клиента его не содержат. CLI-команд для записи учётных данных и уровня нет.
-- **Опасные операции требуют подтверждения в вызове.** Переустановка ОС, удаление PTR-записей, удаление webhook, заказ, апгрейд и отмена VPS выполняются только с `confirm: true` в аргументах: без него ничего не отправляется. У EDIS нет песочницы: денежные операции создают реальные заказы и счета.
+- **Инструмент на каждую операцию.** Инструменты генерируются при сборке из снимка спецификации (`crates/edisglobal-com-api/spec/`), составленного из публичной документации EDIS (docs.edisglobal.com, OpenAPI). Операции без своего инструмента в выбранных наборах доступны через `api_search` (поиск по-английски и по-русски) и `api_request` (любой путь в пределах уровня доступа).
+- **Только чтение по умолчанию.** Права живут только в профиле: уровень `read`, `write` или `destructive` и каталоги для локальных файлов. Инструменты выше уровня не регистрируются. Уровень меняется в `edisglobal-com-mcp ui`; на macOS права сверх чтения действуют только после одобрения владельцем (Touch ID или пароль).
+- **Учётные данные — только в системном хранилище.** Email и пароль кабинета вводятся в `auth login` или `connect` (пароль — скрытым вводом), проверяются входом в EDIS и хранятся в macOS Keychain, Secret Service в Linux или Credential Manager в Windows. Ни переменные окружения, ни аргументы, ни конфигурация клиента их не содержат.
+- **Опасные операции требуют подтверждения в вызове.** Переустановка ОС, замена диска, удаление PTR-записей и webhook, заказ, апгрейд, отмена и смена IP выполняются только с `confirm: true`: без него ничего не отправляется. У EDIS нет песочницы: денежные операции создают реальные заказы и счета.
+
+Переход с версии 0.1 (новые имена инструментов и команды CLI) описан в [docs/migration.md](docs/migration.md).
 
 ## Установка
 
-До первого релиза — сборка из исходников:
+```sh
+brew install filipov-dev/tap/edisglobal-com-mcp
+```
+
+или из исходников:
 
 ```sh
 cargo install --path crates/edisglobal-com-mcp
@@ -17,107 +23,80 @@ cargo install --path crates/edisglobal-com-mcp
 
 ## Быстрый старт
 
-1. Включите API-доступ в клиентском портале EDIS (требуется хотя бы одна активная VPS на аккаунте).
-2. Создайте профиль и введите учётные данные кабинета:
+1. Включите API-доступ в клиентском портале EDIS. Management API работает только при активной VPS на аккаунте; Order API и Looking Glass — и без неё.
+2. Зарегистрируйте сервер в MCP-клиенте:
+
+   ```sh
+   edisglobal-com-mcp connect claude-code   # или: edisglobal-com-mcp connect codex
+   ```
+
+   Команда спрашивает email и пароль кабинета, проверяет вход, сохраняет их в системное хранилище под профилем `claude-code` (или `codex`) и после подтверждения записывает в конфигурацию клиента команду `edisglobal-com-mcp serve --profile claude-code`. Новый профиль — только чтение.
+3. Если агенту нужны операции с VPS, поднимите уровень доступа в `edisglobal-com-mcp ui` и перезапустите клиент.
+
+Без регистрации в клиенте учётные данные сохраняет `edisglobal-com-mcp auth login --profile <имя>`. У каждого профиля свои учётные данные и настройки: заведите отдельный профиль для каждого агента.
+
+## Команды
+
+| Команда | Что делает |
+| --- | --- |
+| `serve --profile <имя>` | MCP-сервер через stdio с настройками профиля (по умолчанию `default`). Других параметров нет. |
+| `connect <claude-code\|codex>` | Сохраняет учётные данные (если их ещё нет) и регистрирует сервер в клиенте. |
+| `auth login`, `auth status`, `auth logout [--forget]` | Сохранить, показать (без секретов) или удалить учётные данные профиля; `--forget` удаляет и профиль с одобренными правами. |
+| `ui` | Настройки профилей: уровень доступа, каталоги для файлов, наборы инструментов, наборы по запросу, таймаут, предел ответа, логи. Там же — регистрации в Claude Code и Codex, проверка входа в EDIS и вызов инструментов. |
+| `call [<инструмент> аргумент=значение ...]` | Вызов инструмента из консоли с настройками профиля, как у агента; без инструмента — список инструментов. |
+| `toolsets` | Список наборов инструментов. |
+
+Примеры `call`:
 
 ```sh
-edisglobal-com-mcp ui
+edisglobal-com-mcp call order_services jq='[.data[] | {kvm_id, status}]'
+edisglobal-com-mcp call kvm_power_state kvm_id=<kvm_id>
+edisglobal-com-mcp call lg_locations
+edisglobal-com-mcp call api_search query='reverse dns'
 ```
-
-3. Поднимите уровень доступа, если агенту нужны операции с VPS (по умолчанию — только чтение). На macOS приложение попросит Touch ID или пароль.
-4. Добавьте сервер в конфигурацию MCP-клиента:
-
-```json
-{
-  "mcpServers": {
-    "edisglobal-com": {
-      "command": "edisglobal-com-mcp",
-      "args": ["serve", "--profile", "default"]
-    }
-  }
-}
-```
-
-Для отдельного агента создайте свой профиль (`edisglobal-com-mcp ui`) и укажите его в `--profile` — у каждого профиля свои учётные данные и свой уровень доступа.
 
 ## Уровни доступа
 
 | Уровень | Что видно агенту |
-|---|---|
-| `read` (по умолчанию) | Состояние VPS, образы и ISO, детали, трафик, PTR, услуги, каталог заказов, баланс |
+| --- | --- |
+| `read` (по умолчанию) | Состояние VPS, образы и ISO, детали, трафик, PTR, webhooks, услуги, каталог заказов, баланс, Looking Glass |
 | `write` | Плюс питание, монтирование ISO, конфигурация, auto-hydration, VNC, webhooks, запись PTR |
-| `destructive` | Плюс переустановка ОС, удаление PTR и webhook, заказ/апгрейд/отмена VPS — каждое действие с `confirm: true` |
+| `destructive` | Плюс переустановка ОС, замена диска, удаление PTR и webhook, заказ, апгрейд, отмена и смена IP — каждое действие с `confirm: true` |
 
-Уровень меняется только в `edisglobal-com-mcp ui`. На macOS расширение прав проходит через одобрение владельца; без одобрения сервер работает на чтение с предупреждением в stderr.
+Без одобрения на macOS сервер работает на чтение и пишет об этом в stderr.
 
 ## Инструменты
 
-Кабинет — три сущности: сервер аутентификации (сессии), Management API (управление VPS) и Order API (каталог и заказы). Имена инструментов образованы от функций снимка с точкой, заменённой на дефис; в вызовах принимаются оба написания. Состав соответствует текущему снимку спецификации:
+Кабинет — три сущности: сервер аутентификации (сессии), Management API (управление VPS по `kvm_id`) и Order API (услуги, каталог, заказы); плюс публичный Looking Glass. Инструменты разбиты на наборы:
 
-| Инструмент | Набор | Уровень | Что делает |
-|---|---|---|---|
-| `kvm-power-state` | `power` | read | Состояние питания VPS |
-| `kvm-power-on` | `power` | write | Включить VPS |
-| `kvm-power-off` | `power` | write | Выключить VPS |
-| `kvm-reset` | `power` | write | Жёсткий сброс (cold boot) |
-| `kvm-soft-reset` | `power` | write | Мягкая перезагрузка |
-| `kvm-images` | `install` | read | Список образов автоустановки ОС |
-| `kvm-isos` | `install` | read | Список ISO |
-| `kvm-reinstall` | `install` | destructive, `confirm` | Переустановить ОС (затирает все данные) |
-| `kvm-replace-disk` | `install` | destructive, `confirm` | Заменить диск VPS загруженным qcow2 |
-| `kvm-mount-iso` | `install` | write | Смонтировать ISO |
-| `kvm-unmount-iso` | `install` | write | Отмонтировать ISO |
-| `kvm-download-iso` | `install` | write | Добавить свой ISO по URL |
-| `kvm-config-get` | `vps` | read | Конфигурация железа VPS |
-| `kvm-config-set` | `vps` | write | Сохранить конфигурацию |
-| `kvm-screenshot` | `vps` | read | Скриншот консоли VPS |
-| `kvm-details` | `vps` | read | Краткие детали VPS |
-| `kvm-all-details` | `vps` | read | Полные детали VPS |
-| `kvm-traffic` | `vps` | read | Трафик VPS |
-| `kvm-cpu-usage` | `vps` | read | Загрузка CPU |
-| `kvm-mount-details` | `vps` | read | Смонтированный ISO |
-| `kvm-pool-traffic` | `traffic` | read | Размер глобального трафик-пула |
-| `kvm-refill-log` | `traffic` | read | Журнал пополнений пула |
-| `kvm-autohydration-status` | `traffic` | read | Статус auto-hydration |
-| `kvm-autohydration-enable` | `traffic` | write | Включить auto-hydration |
-| `kvm-autohydration-disable` | `traffic` | write | Выключить auto-hydration |
-| `kvm-pool-assign` | `traffic` | write | Выделить трафик из пула |
-| `kvm-vnc-status` | `settings` | read | Статус VNC |
-| `kvm-vnc-enable` | `settings` | write | Включить VNC с паролем |
-| `kvm-vnc-disable` | `settings` | write | Выключить VNC |
-| `kvm-vnc-keyboard` | `settings` | write | Раскладка клавиатуры VNC |
-| `ptr-get` | `dns` | read | PTR-записи |
-| `ptr-set` | `dns` | write | Записать PTR |
-| `ptr-delete` | `dns` | destructive, `confirm` | Удалить PTR |
-| `hooks-get` | `settings` | read | Webhooks VPS |
-| `hooks-set` | `settings` | write | Webhook порога трафика |
-| `hooks-delete` | `settings` | destructive, `confirm` | Удалить webhook |
-| `order-services` | `order` | read | Услуги аккаунта с `kvm_id` |
-| `order-locations` | `order` | read | Локации VPS |
-| `order-products` | `order` | read | Тарифы локации |
-| `order-billingcycles` | `order` | read | Биллинг-циклы |
-| `order-paymentmethods` | `order` | read | Способы оплаты |
-| `order-balance` | `order` | read | Баланс аккаунта |
-| `lg-ping` | `looking-glass` | read | ICMP-пинг с узла Looking Glass |
-| `lg-port` | `looking-glass` | read | Проверка TCP-порта с узла |
-| `lg-probes` | `looking-glass` | read | MTR и traceroute с узла |
-| `lg-location` | `looking-glass` | read | Информация об узле |
-| `lg-locations` | `looking-glass` | read | Каталог узлов Looking Glass |
-| `lg-client` | `looking-glass` | read | Публичный IP, видимый узлу |
-| `order-serviceid` | `order` | read | Service id по kvm_id |
-| `order-kvmid` | `order` | read | kvm_id по service id |
-| `order-create` | `order` | destructive, `confirm` | Заказ VPS (реальный заказ и счёт) |
-| `order-upgrade` | `order` | destructive, `confirm` | Апгрейд тарифа |
-| `order-cancel` | `order` | destructive, `confirm` | Отмена услуги |
-| `order-ip-change` | `order` | destructive, `confirm` | Смена стандартного IP услуги |
+| Набор | Инструментов | Что внутри |
+| --- | --- | --- |
+| `power` | 5 | `kvm_power_state`, `kvm_power_on`, `kvm_power_off`, `kvm_reset`, `kvm_soft_reset` |
+| `install` | 7 | Образы и ISO, `kvm_reinstall`, `kvm_replace_disk` (загрузка qcow2), монтирование и свой ISO по URL |
+| `vps` | 8 | Детали, конфигурация, загрузка CPU, трафик, скриншот консоли |
+| `traffic` | 6 | Глобальный трафик-пул и auto-hydration |
+| `dns` | 3 | `ptr_get`, `ptr_set`, `ptr_delete` |
+| `settings` | 7 | VNC и webhooks |
+| `order` | 12 | `order_services` (источник `kvm_id`), каталог, баланс, заказ, апгрейд, отмена, смена IP |
+| `looking-glass` | 6 | Ping, проверка TCP-порта, MTR и traceroute с узлов EDIS |
 
-Наборы (`toolsets`) фильтруют список инструментов, если в профиле указаны. Инструменты `kvm-*` и `ptr-*` принимают `kvm_id` — идентификатор VPS из `order-services`: по нему сервер сам открывает сессию и подставляет подпись; хост Management API клиент берёт из ответа auth и проверяет домен. Инструменты `order-*` учётных данных не принимают — сервер подставляет их из профиля сам. Аргументы `ip` у `ptr-*` — JSON: массив для чтения и удаления, объект `{ip: hostname}` для записи.
+Без выбора в профиле включены все наборы. С наборами по запросу сервер стартует только с `api_search`, `api_request`, `list_toolsets`, `enable_toolset` и `disable_toolset` (плюс выбранные наборы), а агент включает нужные наборы сам. Полный список с уровнями — `edisglobal-com-mcp call` или `api_search` с `toolset`; таблица имён — в [docs/migration.md](docs/migration.md).
+
+Инструменты `kvm_*`, `ptr_*` и `hooks_*` принимают `kvm_id` из `order_services`: по нему сервер сам открывает сессию и подставляет подпись. Инструменты `order_*` учётных данных не принимают — сервер подставляет их из профиля. Аргументы `ip` у `ptr_*` — JSON: массив для чтения и удаления, объект `{ip: hostname}` для записи.
+
+### Аргументы и ответы
+
+- `jq` — необязательный фильтр (диалект jaq) к JSON-ответу у инструментов операций и `api_request`, например `[.data[] | {kvm_id, status}]`. Выполняется в отдельном процессе с ограничением времени.
+- `save_to` — сохранить JSON-ответ (после `jq`) в новый файл вместо возврата агенту. Существующие файлы не перезаписываются.
+- Ответ больше предела профиля (по умолчанию 256 КиБ) отклоняется с ошибкой: сузьте его через `jq` или `save_to`.
+- Неизвестные аргументы отклоняются до запроса.
+- Локальные файлы (`file` у `kvm_replace_disk`, `save_to`) — только внутри рабочего каталога сервера, временного каталога системы и каталогов, добавленных в профиль.
 
 ## Безопасность
 
-- Один профиль — один аккаунт EDIS. Email и пароль — только в системном хранилище; команд, печатающих их, не существует, из переменных окружения и аргументов они не читаются.
-- Пароль уходит только POST-формой auth на сервер аутентификации; подписи сессий и учётные данные вырезаются из текстов ошибок. Сессии кэшируются по `kvm_id` и обновляются автоматически по истечении `valid_until`.
-- Запросы идут только к документированным хостам EDIS (`session.edisglobal.com`, `order.edisglobal.com`) и к `api_host` из ответа auth в домене `*.edisglobal.com`; произвольные хосты и пути отклоняются без запроса.
+- Один профиль — один аккаунт EDIS. Email и пароль — только в системном хранилище; команд, печатающих их, нет, из переменных окружения и аргументов они не читаются.
+- Пароль уходит только POST-формой или телом запроса на документированные хосты EDIS. Поля, похожие на учётные данные (`pw`, `password`, `signature`, токены), заменяются в ответах на `[redacted]`, а значение пароля профиля вырезается из любого текста, в том числе из ошибок.
+- Запросы идут только к хостам снимка спецификации (`session.edisglobal.com`, `order.edisglobal.com`, узлы Looking Glass) и к `api_host` из ответа auth в домене `*.edisglobal.com`; произвольные хосты отклоняются без запроса.
 - stdout занят протоколом MCP: логи и диагностика — только в stderr.
 
 ## Сборка и проверки

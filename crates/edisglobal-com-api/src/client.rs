@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,8 +24,18 @@ use serde_json::Value;
 use crate::credentials::{CredentialStore, EdisCredentials};
 use crate::error::{EdisError, truncated_body};
 
+/// Таймаут установки соединения: действует на все запросы, в том числе на загрузку файла.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Таймаут чтения (простоя соединения без данных): действует и на загрузку файла, у которой
+/// нет общего таймаута — многогигабайтный образ не успел бы загрузиться за таймаут запроса.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Лимит тела ответа по умолчанию — 1 МиБ.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Чем заменяются секреты (пароль, подписи сессий) в текстах ошибок и ответах.
+pub const SCRUBBED: &str = "[redacted]";
 
 /// Разрешённый домен kvm-хостов: рабочий `api_host` приходит из ответа auth и
 /// проверяется по этому суффиксу.
@@ -101,7 +111,9 @@ fn unix_now() -> i64 {
 ///
 /// Сессии kvm кэшируются между вызовами; при истечении или отказе 401/403
 /// вызывающий ([`crate::client::EdisClient::ensure_session`] и ядро) обновляет
-/// сессию реальным auth-запросом и повторяет один раз.
+/// сессию реальным auth-запросом и повторяет один раз. Клон дёшев и делит с исходным
+/// клиентом кэш сессий и известные секреты ([`EdisClient::with_response_limit`]).
+#[derive(Clone)]
 pub struct EdisClient {
     http: reqwest::Client,
     /// Сервер аутентификации: единственный получатель пароля.
@@ -111,11 +123,16 @@ pub struct EdisClient {
     store: Arc<dyn CredentialStore>,
     profile: String,
     max_response_bytes: usize,
+    /// Таймаут одного запроса; `None` — без таймаута.
+    timeout: Option<Duration>,
     /// Суффикс разрешённых kvm-хостов; переопределяется только в тестах,
     /// чтобы wiremock на 127.0.0.1 проходил проверку домена.
     kvm_suffix: &'static str,
-    /// Сессии kvm по `kvm_id`, общий для всех вызовов кэш.
-    sessions: Mutex<HashMap<String, KvmSession>>,
+    /// Сессии kvm по `kvm_id`, общий для всех вызовов (и клонов) кэш.
+    sessions: Arc<Mutex<HashMap<String, KvmSession>>>,
+    /// Пароль аккаунта, когда он уже прочитан из хранилища: его значение вырезается из
+    /// ответов ([`EdisClient::scrub`]), даже если EDIS его отразил.
+    password: Arc<Mutex<Option<String>>>,
 }
 
 /// Суффикс kvm-хостов по умолчанию: документированный домен EDIS.
@@ -154,6 +171,8 @@ impl EdisClient {
         kvm_suffix: &'static str,
     ) -> Result<Self, EdisError> {
         let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
             .user_agent(format!("edisglobal-com-mcp/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| EdisError::Network(err.to_string()))?;
@@ -164,9 +183,64 @@ impl EdisClient {
             store,
             profile,
             max_response_bytes,
+            timeout: None,
             kvm_suffix,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            password: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Тот же клиент с таймаутом каждого запроса.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Копия клиента с другим пределом тела ответа (кэш сессий общий): фильтр `jq`
+    /// читает ответ больше предела агента, а предел применяет к своему результату.
+    pub fn with_response_limit(&self, max_response_bytes: usize) -> Self {
+        Self {
+            max_response_bytes,
+            ..self.clone()
+        }
+    }
+
+    /// Предел тела ответа, байт.
+    pub fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// Профиль, учётные данные которого использует клиент.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Заменяет в тексте известные секреты (пароль аккаунта, подписи сессий) на
+    /// [`SCRUBBED`]: защита в глубину для всего, что уходит агенту.
+    pub fn scrub(&self, text: String) -> String {
+        let password = self.password.lock().ok().and_then(|cached| cached.clone());
+        let secrets = self.secrets(password.as_deref());
+        if secrets.iter().any(|secret| text.contains(secret.as_str())) {
+            self.clean(&secrets, text)
+        } else {
+            text
+        }
+    }
+
+    /// Выполняет запрос с таймаутом клиента.
+    async fn send(&self, mut request: reqwest::Request) -> Result<reqwest::Response, EdisError> {
+        if let Some(timeout) = self.timeout {
+            *request.timeout_mut() = Some(timeout);
+        }
+        self.execute(request).await
+    }
+
+    /// Выполняет запрос без общего таймаута: только [`CONNECT_TIMEOUT`] и [`READ_TIMEOUT`].
+    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, EdisError> {
+        self.http
+            .execute(request)
+            .await
+            .map_err(|err| EdisError::Network(err.to_string()))
     }
 
     /// Создаёт сессии для всех VPS аккаунта: POST auth-формой (`email`, `pw`),
@@ -179,18 +253,14 @@ impl EdisClient {
             ("pw".to_owned(), credentials.password().to_owned()),
         ];
         let secrets = self.secrets(Some(credentials.password()));
-        let url = self.join(&self.session_base, "kvm/v2/get/auth")?;
+        let url = self.join(&self.session_base, crate::spec::AUTH_PATH)?;
         let request = self
             .http
             .post(url)
             .form(&form)
             .build()
             .map_err(|err| EdisError::Network(err.to_string()))?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self.send(request).await?;
         let status = response.status();
         let body = self.read_body(response).await?;
 
@@ -322,11 +392,7 @@ impl EdisClient {
             .form(&fields)
             .build()
             .map_err(|err| EdisError::Network(err.to_string()))?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self.send(request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(EdisError::SessionExpired);
@@ -348,25 +414,29 @@ impl EdisClient {
 
     /// Загружает qcow2-образ и заменяет им диск VPS: multipart/form-data на
     /// `api_host` сессии со служебными полями; `yes_purge_all_my_data=1`
-    /// клиент ставит сам — подтверждением служит `confirm` реестра. Файл
-    /// читается с локального диска; имя файла уходит частью multipart.
+    /// клиент ставит сам — подтверждением служит `confirm` реестра.
+    ///
+    /// `file_path` — канонический путь, проверенный политикой файлов ядра. Файл
+    /// открывается один раз и проверяется ([`open_verified`]), содержимое
+    /// читается потоково из проверенного дескриптора. Общего таймаута у
+    /// загрузки нет: действуют только [`CONNECT_TIMEOUT`] и [`READ_TIMEOUT`].
     pub async fn kvm_upload(
         &self,
         session: &KvmSession,
         path: &str,
         form: &[(String, String)],
-        file_path: &str,
+        file_path: &std::path::Path,
     ) -> Result<Value, EdisError> {
         validate_path(path)?;
         let url = self.kvm_url(&session.api_host, path)?;
-        let file_bytes = tokio::fs::read(file_path).await.map_err(|err| {
-            EdisError::Network(format!("cannot read the local file `{file_path}`: {err}"))
-        })?;
-        let file_name = std::path::Path::new(file_path)
+        let (file, len) = open_verified(file_path).await?;
+        let file_name: String = file_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("disk.qcow2")
-            .to_owned();
+            .chars()
+            .map(|c| if c.is_control() { '_' } else { c })
+            .collect();
 
         let mut multipart = reqwest::multipart::Form::new()
             .text("signature", session.signature.clone())
@@ -378,7 +448,7 @@ impl EdisClient {
         }
         multipart = multipart.part(
             "file",
-            reqwest::multipart::Part::bytes(file_bytes).file_name(file_name),
+            reqwest::multipart::Part::stream_with_length(file, len).file_name(file_name),
         );
 
         let secrets = self.secrets(None);
@@ -388,11 +458,7 @@ impl EdisClient {
             .multipart(multipart)
             .build()
             .map_err(|err| EdisError::Network(err.to_string()))?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self.execute(request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(EdisError::SessionExpired);
@@ -424,7 +490,7 @@ impl EdisClient {
         params: &[(String, String)],
         json: bool,
     ) -> Result<Value, EdisError> {
-        if !path.starts_with("/api/v1/") || path.contains("..") {
+        if !path.starts_with("/api/v1/") || !is_plain_path(path) {
             return Err(EdisError::InvalidPath(path.to_owned()));
         }
         let node = node
@@ -464,11 +530,7 @@ impl EdisClient {
         let request = builder
             .build()
             .map_err(|err| EdisError::Network(err.to_string()))?;
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self.send(request).await?;
         let status = response.status();
         let body = self.read_body(response).await?;
         if !status.is_success() {
@@ -540,11 +602,7 @@ impl EdisClient {
                 .build()
                 .map_err(|err| EdisError::Network(err.to_string()))?
         };
-        let response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(|err| EdisError::Network(err.to_string()))?;
+        let response = self.send(request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             // Order API авторизуется каждым запросом: отказ 401/403 — неверные
@@ -569,7 +627,12 @@ impl EdisClient {
     /// Учётные данные профиля из хранилища.
     pub(crate) fn credentials(&self) -> Result<EdisCredentials, EdisError> {
         match self.store.load(&self.profile) {
-            Ok(Some(credentials)) => Ok(credentials),
+            Ok(Some(credentials)) => {
+                if let Ok(mut cached) = self.password.lock() {
+                    *cached = Some(credentials.password().to_owned());
+                }
+                Ok(credentials)
+            }
             Ok(None) => Err(EdisError::NoCredentials {
                 profile: self.profile.clone(),
             }),
@@ -612,7 +675,7 @@ impl EdisClient {
         if let Some(len) = response.content_length()
             && len > max as u64
         {
-            return Err(EdisError::TooLarge);
+            return Err(EdisError::TooLarge { limit: max });
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -621,7 +684,7 @@ impl EdisClient {
             .map_err(|err| EdisError::Network(err.to_string()))?
         {
             if body.len() + chunk.len() > max {
-                return Err(EdisError::TooLarge);
+                return Err(EdisError::TooLarge { limit: max });
             }
             body.extend_from_slice(&chunk);
         }
@@ -644,11 +707,11 @@ impl EdisClient {
         secrets
     }
 
-    /// Заменяет секреты в тексте на `***`.
+    /// Заменяет секреты в тексте на [`SCRUBBED`].
     fn clean(&self, secrets: &[String], text: impl Into<String>) -> String {
         let mut text = text.into();
         for secret in secrets {
-            text = text.replace(secret.as_str(), "***");
+            text = text.replace(secret.as_str(), SCRUBBED);
         }
         text
     }
@@ -662,6 +725,7 @@ impl fmt::Debug for EdisClient {
             .field("order_base", &self.order_base.as_str())
             .field("profile", &self.profile)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
@@ -763,7 +827,7 @@ fn json_value(text: &str) -> Value {
 /// Путь kvm-функции: только префикс `/kvm/v2/` и PTR-троица, без `..`.
 fn validate_path(path: &str) -> Result<(), EdisError> {
     let allowed = path.starts_with("/kvm/v2/") || PTR_PATHS.contains(&path);
-    if !allowed || path.contains("..") {
+    if !allowed || !is_plain_path(path) {
         return Err(EdisError::InvalidPath(path.to_owned()));
     }
     Ok(())
@@ -771,10 +835,77 @@ fn validate_path(path: &str) -> Result<(), EdisError> {
 
 /// Путь order-функции: только префикс `/kvm/v2/`, без `..`.
 fn validate_order_path(path: &str) -> Result<(), EdisError> {
-    if !path.starts_with("/kvm/v2/") || path.contains("..") {
+    if !path.starts_with("/kvm/v2/") || !is_plain_path(path) {
         return Err(EdisError::InvalidPath(path.to_owned()));
     }
     Ok(())
+}
+
+/// Путь без кодирования и нормализации: только `/`, ASCII-буквы, цифры, `_`, `-` и `.`;
+/// без пустых сегментов и сегментов `.` и `..`. Процентное кодирование (`actio%6E`,
+/// `%2e%2e`) запрещено целиком: URL-парсер и сервер EDIS раскодируют его, и путь прошёл бы
+/// сравнение со снимком (уровень доступа, запрет auth и multipart) под чужим видом. Путей
+/// EDIS, которым нужны другие символы, в снимке нет.
+pub fn is_plain_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    })
+}
+
+/// Открывает локальный файл для загрузки и проверяет, что открыт именно файл по этому
+/// пути: путь по-прежнему канонический (без символических ссылок) и указывает на тот же
+/// файл, что открытый дескриптор. Так закрыта гонка между проверкой пути в ядре и
+/// открытием: подмена файла или каталога ссылкой наружу даёт
+/// [`EdisError::LocalFileChanged`], и ничего не отправляется. Возвращает файл и его размер.
+async fn open_verified(path: &std::path::Path) -> Result<(tokio::fs::File, u64), EdisError> {
+    let shown = path.display().to_string();
+    let io = |err: std::io::Error| EdisError::LocalFile {
+        path: shown.clone(),
+        reason: err.to_string(),
+    };
+    let file = tokio::fs::File::open(path).await.map_err(io)?;
+    let opened = file.metadata().await.map_err(io)?;
+    if !opened.is_file() {
+        return Err(EdisError::LocalFile {
+            path: shown,
+            reason: "not a regular file".to_owned(),
+        });
+    }
+    let changed = || EdisError::LocalFileChanged(path.display().to_string());
+    let canonical = tokio::fs::canonicalize(path).await.map_err(|_| changed())?;
+    if canonical != path {
+        return Err(changed());
+    }
+    let current = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| changed())?;
+    if current.file_type().is_symlink() || !same_file(&current, &opened) {
+        return Err(changed());
+    }
+    Ok((file, opened.len()))
+}
+
+/// Один и тот же файл: устройство и inode.
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Без inode (Windows) сравниваются тип, размер и время изменения: подмену на другой файл
+/// это обнаруживает в большинстве случаев, а символическую ссылку отсекает проверка
+/// канонического пути.
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.is_file() == b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok()
 }
 
 #[cfg(test)]
@@ -1155,7 +1286,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, EdisError::UnknownKvm { .. }), "{err:?}");
-        assert!(err.to_string().contains("order-services"), "{err}");
+        assert!(err.to_string().contains("order_services"), "{err}");
     }
 
     #[tokio::test]
@@ -1277,7 +1408,7 @@ mod tests {
             .kvm_call(&session, "/kvm/v2/get/all_details", &[])
             .await
             .unwrap_err();
-        assert!(matches!(err, EdisError::TooLarge), "{err:?}");
+        assert!(matches!(err, EdisError::TooLarge { .. }), "{err:?}");
     }
 
     #[tokio::test]
@@ -1374,6 +1505,33 @@ mod tests {
         assert_eq!(session_server.received_requests().await.unwrap().len(), 0);
     }
 
+    #[test]
+    fn only_plain_paths_are_allowed() {
+        for good in [
+            "/kvm/v2/get/power",
+            "/get/ptr",
+            "/kvm/v2/get/account-balance",
+            "/api/v1/ping",
+        ] {
+            assert!(is_plain_path(good), "{good}");
+        }
+        for bad in [
+            "/kvm/v2/set/poweo%6E",
+            "/kvm/v2/%2e%2e/get/auth",
+            "/kvm/v2/./get/auth",
+            "/kvm/v2//get/power",
+            "/kvm/v2/get/power/",
+            "/kvm/v2/get/power;x",
+            "/kvm/v2/get\\power",
+            "/kvm/v2/get/pow er",
+            "kvm/v2/get/power",
+        ] {
+            assert!(!is_plain_path(bad), "{bad}");
+        }
+        assert!(validate_path("/kvm/v2/get/actio%6E").is_err());
+        assert!(validate_order_path("/kvm/v2/%2e%2e/x").is_err());
+    }
+
     #[tokio::test]
     async fn kvm_upload_sends_multipart_with_file() {
         let session_server = MockServer::start().await;
@@ -1402,19 +1560,56 @@ mod tests {
 
         let client = client_at(&session_server, &order_server, 1024 * 1024);
         let session = client.ensure_session(KVM_ID).await.unwrap();
-        let dir = std::env::temp_dir().join("disk.qcow2");
-        std::fs::write(&dir, b"qcow-bytes-CONTENT").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("disk.qcow2");
+        std::fs::write(&file, b"qcow-bytes-CONTENT").unwrap();
         let value = client
             .kvm_upload(
                 &session,
                 "/kvm/v2/upload_qcow2",
                 &[("pw".to_owned(), "root-pw".to_owned())],
-                dir.to_str().unwrap(),
+                &file,
             )
             .await
             .unwrap();
         assert_eq!(value["status"], "success");
-        std::fs::remove_file(&dir).unwrap();
+    }
+
+    /// Путь, который перестал быть каноническим (символическая ссылка вместо файла), —
+    /// отказ до отправки.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kvm_upload_rejects_a_swapped_path() {
+        let session_server = MockServer::start().await;
+        let order_server = MockServer::start().await;
+        mount_auth(
+            &session_server,
+            auth_body(3600, session_server.uri().as_str()),
+            1,
+        )
+        .await;
+        let client = client_at(&session_server, &order_server, 1024 * 1024);
+        let session = client.ensure_session(KVM_ID).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = root.join("outside.qcow2");
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = root.join("disk.qcow2");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = client
+            .kvm_upload(&session, "/kvm/v2/upload_qcow2", &[], &link)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EdisError::LocalFileChanged(_)), "{err}");
+        let uploads = session_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/kvm/v2/upload_qcow2")
+            .count();
+        assert_eq!(uploads, 0);
     }
 
     #[tokio::test]

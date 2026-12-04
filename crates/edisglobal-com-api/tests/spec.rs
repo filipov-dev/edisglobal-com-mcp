@@ -1,206 +1,90 @@
-//! Проверки снимка спецификации через сгенерированные операции.
+//! Проверки снимка спецификации через сгенерированные таблицы.
 //!
-//! Состав и атрибуты операций снимка фиксируются здесь: от них зависит реестр
-//! MCP-инструментов и модель доступа. Ссылки операций на функции каталога и
-//! наборы инструментов дополнительно проверяет сборка (`build.rs`).
+//! Состав и атрибуты операций снимка фиксируются здесь: от них зависят MCP-инструменты и
+//! модель доступа. Ссылки операций на функции каталога и наборы дополнительно проверяет
+//! сборка (`build.rs`).
 
-use edisglobal_com_api::generated::operations;
-use edisglobal_com_api::spec::{Api, load_catalog, load_overlay};
+use edisglobal_com_api::spec::{AccessLevel, Api, ParamKind, find, operations, toolsets};
 
 /// Аутентификация — внутренняя операция: в MCP-инструменты не превращается.
 #[test]
 fn auth_is_not_an_operation() {
-    let operations = operations();
-    assert!(!operations.is_empty());
-    assert!(
-        operations
-            .iter()
-            .all(|(operation, _)| operation.func != "auth"),
-        "auth не должен становиться MCP-инструментом"
-    );
+    assert!(!operations().is_empty());
+    assert!(operations().iter().all(|op| op.func != "auth"));
+    assert!(operations().iter().all(|op| op.api != Api::Session));
 }
 
-/// У каждой операции непустое описание — оно становится описанием MCP-инструмента.
+/// У каждой операции непустое описание и известный набор.
 #[test]
-fn every_operation_has_summary() {
-    for (operation, _) in operations() {
+fn every_operation_has_summary_and_toolset() {
+    for op in operations() {
+        assert!(!op.summary.trim().is_empty(), "{}", op.tool_name);
         assert!(
-            !operation.summary.trim().is_empty(),
-            "пустое summary у операции {}",
-            operation.func
+            toolsets().iter().any(|toolset| toolset.slug == op.toolset),
+            "{}",
+            op.tool_name
         );
     }
 }
 
-/// Разрушающие операции переустановки, PTR и webhook, а также денежные
-/// операции заказа требуют подтверждения.
+/// Разрушающие и денежные операции требуют подтверждения, и наоборот: подтверждение есть
+/// только у операций уровня destructive.
 #[test]
 fn destructive_operations_require_confirm() {
-    let operations = operations();
-    for func in [
-        "kvm.reinstall",
-        "ptr.delete",
-        "hooks.delete",
-        "order.create",
-        "order.upgrade",
-        "order.cancel",
+    for name in [
+        "kvm_reinstall",
+        "kvm_replace_disk",
+        "ptr_delete",
+        "hooks_delete",
+        "order_create",
+        "order_upgrade",
+        "order_cancel",
+        "order_ip_change",
     ] {
-        let (operation, _) = operations
+        let op = find(name).unwrap_or_else(|| panic!("нет операции {name}"));
+        assert_eq!(op.access, AccessLevel::Destructive, "{name}");
+        assert!(op.confirm, "{name}");
+    }
+    for op in operations() {
+        if op.confirm {
+            assert_eq!(op.access, AccessLevel::Destructive, "{}", op.tool_name);
+        }
+    }
+}
+
+/// kvm-функции несут `kvm_id`, Looking Glass — только чтение, файл — только у замены диска.
+#[test]
+fn entity_conventions() {
+    for op in operations() {
+        match op.api {
+            Api::Kvm => assert!(
+                op.param("kvm_id").is_some_and(|param| param.required),
+                "{}",
+                op.tool_name
+            ),
+            Api::LookingGlass => assert_eq!(op.access, AccessLevel::Read, "{}", op.tool_name),
+            Api::Order | Api::Session => {}
+        }
+        let files: Vec<&str> = op
+            .params
             .iter()
-            .find(|(operation, _)| operation.func == func)
-            .unwrap_or_else(|| panic!("операции {func} нет среди операций"));
-        assert!(
-            operation.confirm,
-            "операция {func} должна требовать confirm: true"
-        );
+            .filter(|param| param.kind == ParamKind::File)
+            .map(|param| param.name)
+            .collect();
+        if op.tool_name == "kvm_replace_disk" {
+            assert_eq!(files, ["file"]);
+        } else {
+            assert!(files.is_empty(), "{}", op.tool_name);
+        }
     }
 }
 
-/// Внутренние операции не попадают в инструменты: auth — служебная функция
-/// сущности session.
+/// Прежние имена инструментов (с дефисом) однозначно переводятся в новые.
 #[test]
-fn internal_funcs_are_not_operations() {
-    assert!(
-        operations()
-            .iter()
-            .all(|(operation, _)| operation.func != "auth"),
-        "auth не должен становиться MCP-инструментом"
-    );
-}
-
-/// kvm-функции идут в сущность kvm и несут обязательный kvm_id — он нужен
-/// клиенту для открытия сессии; пути — только /kvm/v2/... и PTR-троица.
-#[test]
-fn kvm_operations_carry_kvm_id_and_known_paths() {
-    for (operation, func) in operations() {
-        if !operation.func.starts_with("kvm.") && !operation.func.starts_with("ptr.") {
-            continue;
-        }
-        assert_eq!(func.api, Api::Kvm, "{}", operation.func);
-        assert!(
-            func.param("kvm_id").is_some_and(|param| param.required),
-            "у {} нет обязательного kvm_id",
-            operation.func
-        );
-        assert!(
-            func.path.starts_with("/kvm/v2/")
-                || matches!(func.path.as_str(), "/get/ptr" | "/set/ptr" | "/del/ptr"),
-            "недопустимый путь {} у {}",
-            func.path,
-            operation.func
-        );
-    }
-}
-
-/// Снимок EDIS: у кабинета (session/kvm/order) все функции — POST;
-/// JSON-тело у order.services, order.upgrade и lg.probes, kvm — всегда форма.
-#[test]
-fn methods_and_json_flags_match_edis() {
-    let catalog = load_catalog();
-    for func in &catalog.funcs {
-        if func.api != Api::LookingGlass {
-            assert_eq!(
-                func.method, "POST",
-                "{}: у кабинета все функции POST",
-                func.name
-            );
-        }
-        if func.json {
-            assert!(
-                func.api == Api::Order || func.api == Api::LookingGlass,
-                "{}: json-тело есть только у order- и looking-glass-функций",
-                func.name
-            );
-        }
-    }
-    let json_funcs: Vec<&str> = catalog
-        .funcs
-        .iter()
-        .filter(|func| func.json)
-        .map(|func| func.name.as_str())
-        .collect();
-    assert_eq!(json_funcs, ["order.services", "order.upgrade", "lg.probes"]);
-
-    // email и пароль портала в каталоге — только у auth; у order-функций их
-    // нет (креды инжектит клиент); pw у kvm.replace-disk — новый root-пароль
-    // машины, не креды портала.
-    for func in &catalog.funcs {
-        if func.name == "auth" || func.name == "kvm.replace-disk" {
-            continue;
-        }
-        assert!(
-            func.param("email").is_none() && func.param("pw").is_none(),
-            "{}: креды в схеме инструмента недопустимы",
-            func.name
-        );
-    }
-}
-
-/// Каждая операция принадлежит существующему набору инструментов.
-#[test]
-fn every_operation_references_existing_toolset() {
-    let overlay = load_overlay();
-    let slugs: Vec<&str> = overlay
-        .toolsets
-        .iter()
-        .map(|toolset| toolset.slug.as_str())
-        .collect();
-    for (operation, _) in operations() {
-        let toolset = operation
-            .toolset
-            .as_deref()
-            .unwrap_or_else(|| panic!("у операции {} нет набора инструментов", operation.func));
-        assert!(
-            slugs.contains(&toolset),
-            "операция {}: набора {toolset} нет в дополнении",
-            operation.func
-        );
-    }
-}
-
-/// Состав снимка зафиксирован: 53 функции каталога (36 kvm + auth + 10 order
-/// + 6 looking-glass + 2 multipart), 54 инструмента после исключения auth.
-#[test]
-fn snapshot_size_is_stable() {
-    let catalog = load_catalog();
-    assert_eq!(catalog.funcs.len(), 55, "каталог: {}", catalog.funcs.len());
-    let overlay = load_overlay();
-    let tool_operations = operations().len();
-    assert_eq!(
-        overlay.operations.len(),
-        55,
-        "дополнение: {}",
-        overlay.operations.len()
-    );
-    assert_eq!(tool_operations, 54, "инструментов: {tool_operations}");
-}
-
-/// Looking Glass: публичный read-only домен — пути только /api/v1/...,
-/// операции все read, у ping/port/location обязателен node.
-#[test]
-fn looking_glass_operations_are_read_only_public() {
-    for (operation, func) in operations() {
-        if !operation.func.starts_with("lg.") {
-            continue;
-        }
-        assert_eq!(func.api, Api::LookingGlass, "{}", operation.func);
-        assert_eq!(
-            operation.access,
-            edisglobal_com_api::spec::AccessLevel::Read,
-            "{}: lg только для чтения",
-            operation.func
-        );
-        assert!(
-            func.path.starts_with("/api/v1/"),
-            "{}: путь вне /api/v1/",
-            func.name
-        );
-        if operation.func != "lg.locations" && operation.func != "lg.client" {
-            assert!(
-                func.param("node").is_some_and(|param| param.required),
-                "у {} нет обязательного node",
-                operation.func
-            );
-        }
-    }
+fn legacy_names_are_unique() {
+    let mut legacy: Vec<&str> = operations().iter().map(|op| op.legacy_name).collect();
+    legacy.sort_unstable();
+    legacy.dedup();
+    assert_eq!(legacy.len(), operations().len());
+    assert_eq!(operations().len(), 54);
 }

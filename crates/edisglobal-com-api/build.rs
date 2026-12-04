@@ -1,8 +1,8 @@
 //! Сборка операций из снимка спецификации кабинета EDIS Global.
 //!
-//! Результат — `$OUT_DIR/operations.rs` с сырыми строками снимка
-//! (`CATALOG_JSON`, `OVERLAY_JSON`), которые подключает модуль `generated`
-//! в `src/lib.rs` и превращает в операции MCP-инструментов.
+//! Результат — `$OUT_DIR/operations.rs` со статическими таблицами: базовые адреса
+//! сущностей, наборы инструментов и операции с готовой схемой аргументов (`input_schema`).
+//! Их подключает `src/spec.rs`; во время работы сервер снимок не разбирает.
 //!
 //! Ошибки снимка ловятся здесь, до запуска сервера: некорректный JSON или
 //! операция дополнения, ссылающаяся на функцию, которой нет в каталоге, или
@@ -28,7 +28,7 @@ fn main() {
     validate_overlay(&overlay, &catalog);
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR не задан")).join("operations.rs");
-    fs::write(&out, operations_rs(&catalog_raw, &overlay_raw))
+    fs::write(&out, operations_rs(&catalog, &overlay))
         .expect("не удалось записать сгенерированные операции");
 }
 
@@ -148,6 +148,11 @@ fn validate_catalog(catalog: &serde_json::Value) {
             {
                 panic!("{CATALOG_PATH}: параметр {name}.{param_name}: нет булева required");
             }
+            if let Some(kind) = param.get("type")
+                && !matches!(kind.as_str(), Some("string" | "file"))
+            {
+                panic!("{CATALOG_PATH}: параметр {name}.{param_name}: type {kind} вне string|file");
+            }
         }
     }
 }
@@ -217,16 +222,197 @@ fn validate_overlay(overlay: &serde_json::Value, catalog: &serde_json::Value) {
     }
 }
 
-/// Текст `$OUT_DIR/operations.rs`: сырые строки снимка в raw-строках Rust.
-fn operations_rs(catalog_raw: &str, overlay_raw: &str) -> String {
-    for (name, raw) in [("CATALOG_JSON", catalog_raw), ("OVERLAY_JSON", overlay_raw)] {
-        // Завершающая последовательность raw-строки не может встретиться в снимке
-        // с отступами; проверяем явно, чтобы сборка не прошла мимо искажённых данных.
-        if raw.contains("\"##") {
-            panic!("{name}: снимок содержит последовательность, недопустимую в raw-строке Rust");
+/// Имя MCP-инструмента для функции снимка: точки и дефисы — подчёркивания
+/// (`kvm.power-state` → `kvm_power_state`), как имена инструментов соседних серверов.
+fn tool_name(func: &str) -> String {
+    func.replace(['.', '-'], "_")
+}
+
+/// Прежнее имя инструмента (до перехода на mcp-kit 0.3): точка заменялась на дефис.
+fn legacy_name(func: &str) -> String {
+    func.replace('.', "-")
+}
+
+fn variant(value: &str, pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .find(|(key, _)| *key == value)
+        .map(|(_, variant)| (*variant).to_owned())
+        .unwrap_or_else(|| panic!("неизвестное значение {value}"))
+}
+
+/// Схема аргументов инструмента: параметры функции строками (файл — путь), плюс
+/// обязательный `confirm` у операций с подтверждением. Фильтр `jq` добавляет реестр.
+fn input_schema(func: &serde_json::Value, confirm: bool) -> String {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for param in as_array(func, CATALOG_PATH, "params") {
+        let name = str_field(param, CATALOG_PATH, "name");
+        let mut description = str_field(param, CATALOG_PATH, "description").to_owned();
+        if param.get("type").and_then(|kind| kind.as_str()) == Some("file") {
+            description.push_str(
+                ". A path to a local file (absolute, or relative to the server's working \
+                 directory) inside the directories allowed by the server",
+            );
+        }
+        properties.insert(
+            name.to_owned(),
+            serde_json::json!({"type": "string", "description": description}),
+        );
+        if param.get("required").and_then(|value| value.as_bool()) == Some(true) {
+            required.push(serde_json::Value::String(name.to_owned()));
         }
     }
-    format!(
-        "pub const CATALOG_JSON: &str = r##\"{catalog_raw}\"##;\n\npub const OVERLAY_JSON: &str = r##\"{overlay_raw}\"##;\n"
-    )
+    if confirm {
+        properties.insert(
+            "confirm".to_owned(),
+            serde_json::json!({
+                "type": "boolean",
+                "description": "Set to true to confirm this irreversible operation. Without it \
+                                nothing is sent."
+            }),
+        );
+        required.push(serde_json::Value::String("confirm".to_owned()));
+    }
+    serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+    .to_string()
+}
+
+/// Текст `$OUT_DIR/operations.rs`: статические таблицы базовых адресов, наборов и
+/// операций. Внутренние операции (`internal`) в таблицу не попадают, путь auth — отдельная
+/// константа для клиента.
+fn operations_rs(catalog: &serde_json::Value, overlay: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let apis = catalog
+        .get("apis")
+        .and_then(|value| value.as_object())
+        .expect("apis проверены");
+    let api_variants = [
+        ("session", "Api::Session"),
+        ("kvm", "Api::Kvm"),
+        ("order", "Api::Order"),
+        ("looking-glass", "Api::LookingGlass"),
+    ];
+    out.push_str("pub(crate) static BASES: &[(Api, &str)] = &[\n");
+    for (key, base) in apis {
+        let base = base.as_str().expect("адрес проверен");
+        writeln!(out, "    ({}, {base:?}),", variant(key, &api_variants)).expect("строка");
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("pub(crate) static TOOLSETS: &[ToolsetDef] = &[\n");
+    for toolset in as_array(overlay, OVERLAY_PATH, "toolsets") {
+        writeln!(
+            out,
+            "    ToolsetDef {{ slug: {:?}, description: {:?} }},",
+            str_field(toolset, OVERLAY_PATH, "slug"),
+            str_field(toolset, OVERLAY_PATH, "description"),
+        )
+        .expect("строка");
+    }
+    out.push_str("];\n\n");
+
+    let funcs = as_array(catalog, CATALOG_PATH, "funcs");
+    let find = |name: &str| {
+        funcs
+            .iter()
+            .find(|func| str_field(func, CATALOG_PATH, "name") == name)
+            .expect("ссылка проверена")
+    };
+    let mut auth_path = None;
+    let mut names = Vec::new();
+    out.push_str("pub(crate) static OPERATIONS: &[OperationDef] = &[\n");
+    for operation in as_array(overlay, OVERLAY_PATH, "operations") {
+        let name = str_field(operation, OVERLAY_PATH, "func");
+        let func = find(name);
+        let access = str_field(operation, OVERLAY_PATH, "access");
+        if access == "internal" {
+            if name == "auth" {
+                auth_path = Some(str_field(func, CATALOG_PATH, "path").to_owned());
+            }
+            continue;
+        }
+        let tool = tool_name(name);
+        if names.contains(&tool) {
+            panic!("{OVERLAY_PATH}: имя инструмента {tool} встречается дважды");
+        }
+        names.push(tool.clone());
+        let toolset = operation
+            .get("toolset")
+            .and_then(|value| value.as_str())
+            .unwrap_or_else(|| panic!("{OVERLAY_PATH}: у операции {name} нет набора"));
+        let confirm = operation
+            .get("confirm")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let flag = |field: &str| func.get(field).and_then(|value| value.as_bool()) == Some(true);
+        let mut params = String::new();
+        for param in as_array(func, CATALOG_PATH, "params") {
+            let kind = match param.get("type").and_then(|kind| kind.as_str()) {
+                Some("file") => "ParamKind::File",
+                _ => "ParamKind::String",
+            };
+            let location = variant(
+                str_field(param, CATALOG_PATH, "location"),
+                &[
+                    ("query", "ParamLocation::Query"),
+                    ("form", "ParamLocation::Form"),
+                    ("path", "ParamLocation::Path"),
+                    ("body", "ParamLocation::Body"),
+                ],
+            );
+            write!(
+                params,
+                "ParamDef {{ name: {:?}, location: {location}, required: {}, kind: {kind}, description: {:?} }}, ",
+                str_field(param, CATALOG_PATH, "name"),
+                param.get("required").and_then(|value| value.as_bool()) == Some(true),
+                str_field(param, CATALOG_PATH, "description"),
+            )
+            .expect("строка");
+        }
+        writeln!(
+            out,
+            "    OperationDef {{ tool_name: {tool:?}, func: {name:?}, legacy_name: {legacy:?}, \
+             api: {api}, method: {method}, path: {path:?}, params: &[{params}], json: {json}, \
+             multipart: {multipart}, access: {access}, toolset: {toolset:?}, confirm: {confirm}, \
+             summary: {summary:?}, description: {description:?}, input_schema: {schema:?} }},",
+            legacy = legacy_name(name),
+            api = variant(str_field(func, CATALOG_PATH, "api"), &api_variants),
+            method = variant(
+                str_field(func, CATALOG_PATH, "method"),
+                &[
+                    ("GET", "HttpMethod::Get"),
+                    ("POST", "HttpMethod::Post"),
+                    ("DELETE", "HttpMethod::Delete"),
+                ],
+            ),
+            path = str_field(func, CATALOG_PATH, "path"),
+            json = flag("json"),
+            multipart = flag("multipart"),
+            access = variant(
+                access,
+                &[
+                    ("read", "AccessLevel::Read"),
+                    ("write", "AccessLevel::Write"),
+                    ("destructive", "AccessLevel::Destructive"),
+                ],
+            ),
+            summary = str_field(operation, OVERLAY_PATH, "summary"),
+            description = str_field(func, CATALOG_PATH, "description"),
+            schema = input_schema(func, confirm),
+        )
+        .expect("строка");
+    }
+    out.push_str("];\n\n");
+    let auth_path =
+        auth_path.unwrap_or_else(|| panic!("{OVERLAY_PATH}: нет внутренней операции auth"));
+    writeln!(out, "pub const AUTH_PATH: &str = {auth_path:?};").expect("строка");
+    out
 }

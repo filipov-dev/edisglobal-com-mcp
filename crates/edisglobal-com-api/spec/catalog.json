@@ -43,7 +43,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Power state of the VPS."
@@ -58,7 +58,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Power on the VPS."
@@ -73,7 +73,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Power off the VPS."
@@ -88,7 +88,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Hard reset (cold boot): the hypervisor process restarts immediately, unsaved data is lost."
@@ -103,7 +103,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Soft reset of the VPS."
@@ -118,10 +118,10 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
-      "description": "List of autoinstall OS images; image names feed kvm-reinstall."
+      "description": "List of autoinstall OS images; image names feed kvm_reinstall."
     },
     {
       "api": "kvm",
@@ -133,10 +133,10 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
-      "description": "List of available ISO images; names feed kvm-mount-iso."
+      "description": "List of available ISO images; names feed kvm_mount_iso."
     },
     {
       "api": "kvm",
@@ -148,13 +148,13 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "image",
           "location": "form",
           "required": true,
-          "description": "OS image name from `kvm-images`"
+          "description": "OS image name from `kvm_images`"
         },
         {
           "name": "password",
@@ -181,13 +181,13 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "iso",
           "location": "form",
           "required": true,
-          "description": "ISO name from `kvm-isos`"
+          "description": "ISO name from `kvm_isos`"
         },
         {
           "name": "force_reset",
@@ -208,7 +208,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Unmount the ISO from the VPS."
@@ -223,7 +223,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "url",
@@ -244,7 +244,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Current hardware configuration of the VPS."
@@ -259,7 +259,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "operation",
@@ -286,10 +286,10 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
-      "description": "Screenshot of the VPS console (VNC)."
+      "description": "Screenshot of the VPS console (VNC). The image comes inside the JSON response and can be larger than the server response limit (256 KiB by default): pass `save_to` with a new local file path to save the response instead of returning it, or select other fields with `jq`."
     },
     {
       "api": "kvm",
@@ -301,7 +301,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Basic details of the VPS."
@@ -316,7 +316,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Full details of the VPS."
@@ -331,7 +331,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Traffic usage of the VPS."
@@ -346,7 +346,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "CPU usage of the VPS."
@@ -361,7 +361,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Details of the currently mounted ISO."
@@ -376,7 +376,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Global traffic pool size of the account."
@@ -391,7 +391,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "query",
@@ -412,7 +412,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Auto-hydration status of the traffic pool."
@@ -427,7 +427,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "config",
@@ -448,7 +448,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "config",
@@ -469,7 +469,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "traffic",
@@ -490,7 +490,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "VNC access status of the VPS."
@@ -505,7 +505,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "vnc_pw",
@@ -526,7 +526,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "Disable VNC access."
@@ -541,7 +541,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "vnc_keyboard",
@@ -562,7 +562,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "ip",
@@ -583,7 +583,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "ip",
@@ -604,7 +604,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "ip",
@@ -625,7 +625,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         }
       ],
       "description": "All webhooks of the VPS."
@@ -640,7 +640,7 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "callback_method",
@@ -691,13 +691,13 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "id",
           "location": "form",
           "required": true,
-          "description": "Webhook id from `hooks-get`"
+          "description": "Webhook id from `hooks_get`"
         }
       ],
       "description": "Delete a webhook of the VPS."
@@ -729,7 +729,7 @@
           "name": "location_id",
           "location": "form",
           "required": true,
-          "description": "Location id from `order-locations`"
+          "description": "Location id from `order_locations`"
         }
       ],
       "description": "VPS plans for a location: pids, OS ids, addon ids. Credentials are supplied by the server."
@@ -874,7 +874,7 @@
           "name": "node",
           "location": "query",
           "required": true,
-          "description": "Looking Glass node hostname from `lg-locations`, e.g. at.edisglobal.com"
+          "description": "Looking Glass node hostname from `lg_locations`, e.g. at.edisglobal.com"
         },
         {
           "name": "target",
@@ -901,7 +901,7 @@
           "name": "node",
           "location": "query",
           "required": true,
-          "description": "Looking Glass node hostname from `lg-locations`"
+          "description": "Looking Glass node hostname from `lg_locations`"
         },
         {
           "name": "target",
@@ -935,7 +935,7 @@
           "name": "node",
           "location": "query",
           "required": true,
-          "description": "Looking Glass node hostname from `lg-locations`"
+          "description": "Looking Glass node hostname from `lg_locations`"
         },
         {
           "name": "target",
@@ -968,7 +968,7 @@
           "name": "node",
           "location": "query",
           "required": true,
-          "description": "Looking Glass node hostname from `lg-locations`"
+          "description": "Looking Glass node hostname from `lg_locations`"
         }
       ],
       "description": "The node location, its IP addresses and software version."
@@ -1014,13 +1014,14 @@
           "name": "kvm_id",
           "location": "form",
           "required": true,
-          "description": "KVM VPS id (from `order-services`)"
+          "description": "KVM VPS id (from `order_services`)"
         },
         {
           "name": "file",
           "location": "form",
           "required": true,
-          "description": "Local path to the qcow2 image to upload and set as the VPS disk"
+          "description": "Local path to the qcow2 image to upload and set as the VPS disk",
+          "type": "file"
         },
         {
           "name": "pw",

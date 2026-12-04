@@ -3,7 +3,8 @@
 //! Один профиль — один аккаунт EDIS: email и пароль существуют только в системном
 //! хранилище (Keychain на macOS, Credential Manager на Windows, Secret Service на
 //! Linux). Их нет ни в переменных окружения, ни в `.env`, ни в аргументах CLI и
-//! MCP-инструментов: записывает их только TUI (`edisglobal-com-mcp ui`).
+//! MCP-инструментов: записывают их только `edisglobal-com-mcp auth login` и
+//! `edisglobal-com-mcp connect` (пароль — скрытым вводом).
 //!
 //! В одной записи хранилища лежит JSON `{"email": ..., "password": ...}`; учётная
 //! запись — `credentials:<профиль>` сервиса [`KEYRING_SERVICE`]. Двоеточий в именах
@@ -93,8 +94,8 @@ impl fmt::Display for EdisCredentials {
 pub enum CredentialError {
     /// Запись есть, но не разбирается (её изменили не через edisglobal-com-mcp).
     #[error(
-        "the stored credentials of profile `{profile}` are damaged; set them again in \
-         `edisglobal-com-mcp ui`"
+        "the stored credentials of profile `{profile}` are damaged; store them again with \
+         `edisglobal-com-mcp auth login --profile {profile}`"
     )]
     Damaged { profile: String },
     /// Системное хранилище недоступно (нет демона, сессии или доступа).

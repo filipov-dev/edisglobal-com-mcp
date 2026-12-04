@@ -15,9 +15,7 @@ pub enum EdisError {
     Network(String),
 
     /// EDIS отклонил вход: неверный email или пароль.
-    #[error(
-        "EDIS Global rejected the login; check the email and password in `edisglobal-com-mcp ui`"
-    )]
+    #[error("EDIS Global rejected the login; sign in again with `edisglobal-com-mcp auth login`")]
     AuthRejected,
 
     /// Сессия kvm истекла и не восстановилась даже после повторного входа.
@@ -26,7 +24,7 @@ pub enum EdisError {
 
     /// В хранилище нет учётных данных профиля.
     #[error(
-        "no credentials are stored for profile `{profile}`; set them in `edisglobal-com-mcp ui`"
+        "no credentials are stored for profile `{profile}`; store them with `edisglobal-com-mcp auth login --profile {profile}`"
     )]
     NoCredentials { profile: String },
 
@@ -43,7 +41,7 @@ pub enum EdisError {
     Api(String),
 
     /// kvm_id не найден среди сессий аккаунта.
-    #[error("kvm_id `{kvm_id}` is not among the account VPS; call `order-services` for the list")]
+    #[error("kvm_id `{kvm_id}` is not among the account VPS; call `order_services` for the list")]
     UnknownKvm { kvm_id: String },
 
     /// На аккаунте нет VPS: Management API требует хотя бы одну активную машину.
@@ -60,9 +58,21 @@ pub enum EdisError {
     #[error("EDIS response is not valid JSON: {0}")]
     Json(String),
 
-    /// Тело ответа больше лимита [`crate::client::DEFAULT_MAX_RESPONSE_BYTES`].
-    #[error("the EDIS response is too large; narrow the request")]
-    TooLarge,
+    /// Локальный файл для загрузки не открыть или не прочитать.
+    #[error("cannot read the local file `{path}`: {reason}")]
+    LocalFile { path: String, reason: String },
+
+    /// Путь локального файла подменили между проверкой и открытием (символическая ссылка
+    /// или другой файл): файл не отправлен.
+    #[error("the local file `{0}` changed after its path was checked; nothing was sent")]
+    LocalFileChanged(String),
+
+    /// Тело ответа больше предела.
+    #[error(
+        "the EDIS response is larger than {limit} bytes and was not returned; narrow the \
+         request or select less with the `jq` argument"
+    )]
+    TooLarge { limit: usize },
 
     /// Хост kvm вне `*.edisglobal.com`: произвольные хосты запрещены.
     #[error("the API host is outside *.edisglobal.com: `{0}`")]

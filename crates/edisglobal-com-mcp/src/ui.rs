@@ -1,18 +1,17 @@
-//! Взаимодействие с пользователем в `edisglobal-com-mcp ui`.
+//! Взаимодействие с пользователем в интерактивных командах (`auth login`, `connect`, `ui`).
 //!
-//! Вынесено в трейт, чтобы сценарии TUI можно было тестировать без терминала: тесты
-//! подставляют [`testing::ScriptedUi`] с заранее заданными ответами, а настоящий
-//! терминал не открывается.
+//! Вынесено в трейт, чтобы сценарии можно было тестировать без терминала: тесты
+//! подставляют [`testing::ScriptedUi`] с заранее заданными ответами.
 
 use std::io::{self, BufRead, Write};
 
-/// Взаимодействие с пользователем в TUI.
+/// Взаимодействие с пользователем.
 pub trait Ui {
     /// Выводит строку пользователю.
     fn say(&mut self, line: &str);
     /// Скрытый ввод пароля: значение не отображается в терминале.
     fn read_password(&mut self, prompt: &str) -> io::Result<String>;
-    /// Обычный (видимый) ввод строки, например имени профиля или email.
+    /// Обычный (видимый) ввод строки, например email.
     fn ask(&mut self, prompt: &str) -> io::Result<String>;
     /// Вопрос «да/нет»; пустой ответ — `default`. EOF на stdin считается отказом.
     fn confirm(&mut self, question: &str, default: bool) -> io::Result<bool>;
@@ -73,23 +72,52 @@ impl Ui for TerminalUi {
     }
 }
 
+/// Вывод в память без вопросов и ввода: для действий из TUI (`ui`), где терминал занят
+/// интерфейсом. Ввод — ошибка, «да/нет» — отказ.
+#[derive(Debug, Default)]
+pub struct CaptureUi {
+    pub lines: Vec<String>,
+}
+
+impl Ui for CaptureUi {
+    fn say(&mut self, line: &str) {
+        self.lines.push(line.to_owned());
+    }
+
+    fn read_password(&mut self, _prompt: &str) -> io::Result<String> {
+        Err(io::Error::other("password input is not available here"))
+    }
+
+    fn ask(&mut self, _prompt: &str) -> io::Result<String> {
+        Err(io::Error::other("input is not available here"))
+    }
+
+    fn confirm(&mut self, _question: &str, _default: bool) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 pub mod testing {
     use std::collections::VecDeque;
 
     use super::*;
 
-    /// Сценарий ввода для тестов: заранее заданные пароли и ответы, весь вывод и все
-    /// заданные вопросы сохраняются. Настоящий терминал не открывается.
+    /// Сценарий ввода для тестов: заранее заданные пароли, строки и ответы «да/нет»; весь
+    /// вывод и все вопросы сохраняются. Настоящий терминал не открывается.
     #[derive(Debug, Default)]
     pub struct ScriptedUi {
         /// Пароли для скрытого ввода, по порядку.
         pub passwords: VecDeque<String>,
         /// Ответы на видимые вопросы, по порядку.
-        pub answers: VecDeque<String>,
+        pub inputs: VecDeque<String>,
+        /// Ответы «да/нет», по порядку.
+        pub answers: VecDeque<bool>,
         /// Всё, что сценарий вывел пользователю.
         pub output: Vec<String>,
-        /// Заданные вопросы, по порядку.
+        /// Заданные вопросы «да/нет».
+        pub questions: Vec<String>,
+        /// Подсказки ввода (видимого и скрытого).
         pub prompts: Vec<String>,
     }
 
@@ -97,11 +125,6 @@ pub mod testing {
         /// Весь вывод одной строкой.
         pub fn text(&self) -> String {
             self.output.join("\n")
-        }
-
-        /// Задавался ли вопрос с подсказкой, содержащей фрагмент.
-        pub fn asked(&self, fragment: &str) -> bool {
-            self.prompts.iter().any(|prompt| prompt.contains(fragment))
         }
     }
 
@@ -119,15 +142,16 @@ pub mod testing {
 
         fn ask(&mut self, prompt: &str) -> io::Result<String> {
             self.prompts.push(prompt.to_owned());
+            self.inputs
+                .pop_front()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no input scripted"))
+        }
+
+        fn confirm(&mut self, question: &str, _default: bool) -> io::Result<bool> {
+            self.questions.push(question.to_owned());
             self.answers
                 .pop_front()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no answer scripted"))
-        }
-
-        fn confirm(&mut self, question: &str, default: bool) -> io::Result<bool> {
-            parse_yes_no(&self.ask(question)?, default).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "unexpected yes/no answer")
-            })
         }
     }
 }
@@ -147,23 +171,12 @@ mod tests {
     }
 
     #[test]
-    fn scripted_ui_replays_answers_and_records_output() {
-        use testing::ScriptedUi;
-
-        let mut ui = ScriptedUi::default();
-        ui.passwords.push_back("test-password-LEAKCHECK-1".into());
-        ui.answers.push_back("work".into());
-        ui.answers.push_back("n".into());
-
+    fn capture_ui_refuses_input() {
+        let mut ui = CaptureUi::default();
         ui.say("hello");
-        let password = ui.read_password("Password: ").unwrap();
-        assert_eq!(ui.ask("Profile name: ").unwrap(), "work");
-        assert!(!ui.confirm("Create a profile now?", true).unwrap());
-        // Пароль в выводе и вопросах не появляется.
-        let text = ui.text();
-        assert!(!text.contains("test-password-LEAKCHECK-1"), "{text}");
-        assert!(ui.asked("Password"));
-        assert!(ui.asked("Profile name"));
-        assert_eq!(password, "test-password-LEAKCHECK-1");
+        assert!(ui.read_password("Password: ").is_err());
+        assert!(ui.ask("Email: ").is_err());
+        assert!(!ui.confirm("Sure?", true).unwrap());
+        assert_eq!(ui.lines, ["hello"]);
     }
 }
