@@ -23,6 +23,10 @@ BIN_NAME="edisglobal-com-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.2.0 edisglobal-com-mcp-v0.2.0-macos-universal.tar.gz e081aa0e3c508db5eaeee3c2838739b0adb5cfdd9db8b2bf79309416cbac7237 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.2.0/edisglobal-com-mcp-v0.2.0-macos-universal.tar.gz
+v0.2.0 edisglobal-com-mcp-v0.2.0-linux-x86_64.tar.gz bceac8aba39c4c02a54b38c6fe12e84af0b9c827f68eb45e0dc4d82792569134 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.2.0/edisglobal-com-mcp-v0.2.0-linux-x86_64.tar.gz
+v0.2.0 edisglobal-com-mcp-v0.2.0-linux-aarch64.tar.gz 7c0f94c71d36f1049fb2fdb93712ee022ff35455bb8133fb882712d59ebbf8d8 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.2.0/edisglobal-com-mcp-v0.2.0-linux-aarch64.tar.gz
+v0.2.0 SHA256SUMS - https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.2.0/SHA256SUMS
 v0.1.3 edisglobal-com-mcp-v0.1.3-macos-universal.tar.gz 59c6047ab3ab75b33e0a8448582987888d4226f79bb7a319aa4173567f861765 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-macos-universal.tar.gz
 v0.1.3 edisglobal-com-mcp-v0.1.3-linux-x86_64.tar.gz bc83b7826b82f7869660a1b45209b5b8cfc9cedbffa35e0192636917d6e5ce46 https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-linux-x86_64.tar.gz
 v0.1.3 edisglobal-com-mcp-v0.1.3-linux-aarch64.tar.gz 2dee0098aee5df9b64172706c46c220822eae17f797f97ec53f52f74c02d799f https://github.com/filipov-dev/edisglobal-com-mcp/releases/download/v0.1.3/edisglobal-com-mcp-v0.1.3-linux-aarch64.tar.gz
@@ -288,10 +292,10 @@ main() {
   esac
 
   say ""
-  say "Next: create the profile with the cabinet credentials:"
+  say "Next: register the server in an MCP client (it asks for the cabinet email and password):"
+  say "  $BIN_NAME connect claude-code   # or: $BIN_NAME connect codex"
+  say "Change the access level and the other settings in:"
   say "  $BIN_NAME ui"
-  say "Then register the server in an MCP client, for example:"
-  say '  {"command": "edisglobal-com-mcp", "args": ["serve", "--profile", "default"]}'
 }
 
 main "$@"
